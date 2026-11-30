@@ -2095,18 +2095,24 @@ class InvestAiCoreTests {
         assertEquals(88.50, rbhy.unitPrice, 0.001)
         assertTrue(rbhy.isDayTrade)
 
-        // 2) Synthetic brokerage account statement (Extrato de conta corrente)
+        // 2) Synthetic brokerage account statement (Extrato de conta corrente - formato Genial)
         val statementPage = """
             Genial Investimentos
             Extrato de conta corrente
-            Saldo final do período R$ 1.019,04
+            Saldo final do período
+            R $ 1 .0 1 9 ,0 4
             Seg 30 nov 2026
-            Rendimentos em dinheiro - BREXESCTF006 (EXES11) 42,50
-            Dividendos - BRALLDACNOR3 15,80
-            JCP - BRPETRACNPR6 28,10
-            Estorno de dividendos - BRPETRACNPR6 -28,10
-            Operações em bolsa - Nota 1656 -68,50
-            Saldo Em Conta Remunerado 1.019,04
+            Rendimentos +R$ 42,50
+            Rendimento Brexesctf006 200 0,00
+            Rendimentos +R$ 15,80
+            Dividendos Bralldacnor3 100 0,00
+            Rendimentos +R$ 28,10
+            Juros S/ Capital Brpetracnpr6 50 4,21
+            Rendimentos -R$ 28,10
+            Estorno de dividendos Brpetracnpr6 50 0,00
+            Operações em bolsa -R$ 68,50
+            Nota 1656
+            Saldo Em Conta Remunerado +R$ 1.019,04
         """.trimIndent()
 
         val stmtResult = com.example.domain.model.LocalBrokeragePdfParser.parsePages(listOf(statementPage))
