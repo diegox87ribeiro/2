@@ -1359,7 +1359,7 @@ class InvestAiCoreTests {
             "FII EXES CI" to "EXES11",
             "FII SMRE CI ER" to "SMRE11",
             "FII DEVANT CI ER" to "DEVA11",
-            "FII BTG AGRO CI" to "BTAG11",
+            "FII BTG AGRO CI" to "BTAL11",
             "FIAGRO BTAG CI" to "BTAG11",
             "VULCABRAS ON NM" to "VULC3",
             "FII MAUA RE CI" to "MCRE11",
@@ -1383,7 +1383,7 @@ class InvestAiCoreTests {
             "CEA MODAS ON NM" to "CEAB3",
             "COPEL ON NM" to "CPLE3",
             "FIAGRO ECO CI" to "EGAF11",
-            "FII RB YIELD CI" to "RBRI11",
+            "FII RB YIELD CI" to "RBHY11",
             "WIN Z26" to "WINZ26",
             "WDO F27" to "WDOF27"
         )
@@ -1969,7 +1969,184 @@ class InvestAiCoreTests {
         )
         assertEquals(com.example.data.repository.BrokerageDocumentKind.UNSUPPORTED, csvKind)
     }
+
+    @Test
+    fun `B3BrokerageSpecMapper resolves B3 ISIN codes and RBHY11 PFRM3 ALLD3 specs deterministically`() {
+        assertEquals("ALLD3", com.example.domain.model.B3BrokerageSpecMapper.resolveIsin("BRALLDACNOR3"))
+        assertEquals("PETR4", com.example.domain.model.B3BrokerageSpecMapper.resolveIsin("BRPETRACNPR6"))
+        assertEquals("EXES11", com.example.domain.model.B3BrokerageSpecMapper.resolveIsin("BREXESCTF006"))
+        assertEquals("RBHY11", com.example.domain.model.B3BrokerageSpecMapper.resolveIsin("BRRBHYCTF005"))
+        assertEquals("CURY3", com.example.domain.model.B3BrokerageSpecMapper.resolveIsin("BRCURYACNOR3"))
+        assertEquals("MTRE3", com.example.domain.model.B3BrokerageSpecMapper.resolveIsin("BRMTREACNOR6"))
+        assertEquals("DEXP3", com.example.domain.model.B3BrokerageSpecMapper.resolveIsin("BRDEXPACNOR1"))
+        assertEquals("CXSE3", com.example.domain.model.B3BrokerageSpecMapper.resolveIsin("BRCXSEACNOR7"))
+        assertEquals("BEEF3", com.example.domain.model.B3BrokerageSpecMapper.resolveIsin("BRBEEFACNOR6"))
+
+        // Specs from SINACOR brokerage notes
+        assertEquals("RBHY11", com.example.domain.model.B3BrokerageSpecMapper.resolveTicker("FII RB YIELD CI"))
+        assertEquals("BTAL11", com.example.domain.model.B3BrokerageSpecMapper.resolveTicker("FII BTG AGRO CI"))
+        assertEquals("BTAG11", com.example.domain.model.B3BrokerageSpecMapper.resolveTicker("FIAGRO BTAG CI"))
+        assertEquals("PFRM3", com.example.domain.model.B3BrokerageSpecMapper.resolveTicker("PROFARMA ON NM"))
+        assertEquals("ALLD3", com.example.domain.model.B3BrokerageSpecMapper.resolveTicker("ALLIED ON NM"))
+        assertEquals("EXES11", com.example.domain.model.B3BrokerageSpecMapper.resolveTicker("FII EXES CTF BR EXES - BREXESCTF006"))
+    }
+
+    @Test
+    fun `GeminiResilience falls back to gemini-3_5-flash-lite on 503 high demand and 429 quota exceeded and formats Portuguese errors`() = kotlinx.coroutines.runBlocking {
+        com.example.ai.GeminiResilience.clearCooldownsForTest()
+
+        // 1) Retry duration parsing
+        assertEquals(64_351_000L, com.example.ai.GeminiResilience.parseRetryDurationMillis("Please retry in 17h52m31.558s."))
+        assertEquals(45_000L, com.example.ai.GeminiResilience.parseRetryDurationMillis("retry in 45s"))
+
+        // 2) 503 high demand triggers fallback to secondary model
+        val primaryId = com.example.data.repository.GeminiTaskModel.GENERAL.modelId
+        val fastId = com.example.data.repository.GeminiTaskModel.FAST.modelId
+        val triedModels503 = mutableListOf<String>()
+        val result503 = com.example.ai.GeminiResilience.executeWithFallback(
+            preferredModelId = primaryId
+        ) { modelId ->
+            triedModels503.add(modelId)
+            if (modelId == primaryId) {
+                throw IllegalStateException("This model is currently experiencing high demand. Spikes in demand are usually temporary.")
+            }
+            "ok-from-$modelId"
+        }
+        assertEquals("ok-from-$fastId", result503)
+        assertEquals(listOf(primaryId, fastId), triedModels503)
+
+        // 3) 429 quota exceeded marks primary in cooldown so next call goes straight to fallback first
+        com.example.ai.GeminiResilience.clearCooldownsForTest()
+        val firstQuotaCalls = mutableListOf<String>()
+        val resQuota = com.example.ai.GeminiResilience.executeWithFallback(
+            preferredModelId = primaryId
+        ) { modelId ->
+            firstQuotaCalls.add(modelId)
+            if (modelId == primaryId) {
+                throw IllegalStateException("Quota exceeded for metric: generate_content_free_tier_requests, limit: 20. Please retry in 17h52m31s.")
+            }
+            "fallback-ok"
+        }
+        assertEquals("fallback-ok", resQuota)
+        assertEquals(2, firstQuotaCalls.size)
+
+        val secondCalls = mutableListOf<String>()
+        com.example.ai.GeminiResilience.executeWithFallback(
+            preferredModelId = primaryId
+        ) { modelId ->
+            secondCalls.add(modelId)
+            "direct-fallback"
+        }
+        assertEquals(listOf(fastId), secondCalls)
+
+        // 4) Actionable Portuguese error formatting preserves technical detail
+        val formatted429 = com.example.ai.formatFirebaseAiError(
+            IllegalStateException("You exceeded your current quota (limit: 20, Free Tier). Please retry in 17h52m31s."),
+            "Fallback"
+        )
+        assertTrue(formatted429.contains("cota gratuita do Gemini"))
+        assertTrue(formatted429.contains("17h 52min"))
+        assertTrue(formatted429.contains("sem consumir cota da IA"))
+
+        val formatted503 = com.example.ai.formatFirebaseAiError(
+            IllegalStateException("This model is currently experiencing high demand. Please try again later."),
+            "Fallback"
+        )
+        assertTrue(formatted503.contains("alta demanda"))
+        com.example.ai.GeminiResilience.clearCooldownsForTest()
+    }
+
+    @Test
+    fun `LocalBrokeragePdfParser parses SINACOR B3 notes and brokerage statements deterministically without AI quota`() {
+        // 1) Synthetic SINACOR B3 RV Listado page with partial fills and Obs flags
+        val sinacorPage = """
+            NOTA DE NEGOCIAÇÃO
+            Nr. nota   Folha   Data pregão
+            1656       1       12/11/2026
+            GENIAL INSTITUCIONAL CCTVM S/A
+            Negócios realizados
+            Q  Negociação        C/V  Tipo mercado  Prazo  Especificação do título        Obs.  Quantidade  Preço / Ajuste  Valor Operação / Ajuste  D/C
+            B3 RV LISTADOC FRACIONARIO PROFARMA ON NM @# 5 6,80 34,00 D
+            B3 RV LISTADOC FRACIONARIO PROFARMA ON NM @# 5 6,90 34,50 D
+            B3 RV LISTADOV FRACIONARIO FII RB YIELD CI D# 2 88,50 177,00 C
+            Total CBLC 68,50 D
+            Total Bovespa / Soma 0,15 D
+            Líquido para 16/11/2026 108,35 C
+        """.trimIndent()
+
+        val sinacorResult = com.example.domain.model.LocalBrokeragePdfParser.parsePages(listOf(sinacorPage))
+        org.junit.Assert.assertNotNull(sinacorResult)
+        assertEquals("NOTA_B3", sinacorResult!!.documentKind)
+        assertTrue(sinacorResult.parsedLocally)
+        assertEquals(1, sinacorResult.notesCount)
+        assertEquals(2, sinacorResult.orders.size)
+
+        val pfrm = sinacorResult.orders.first { it.ticker == "PFRM3" }
+        assertEquals(OperationType.COMPRA, pfrm.operationType)
+        assertEquals(10.0, pfrm.quantity, 0.001)
+        assertEquals(6.85, pfrm.unitPrice, 0.001)
+        assertEquals(68.50, pfrm.totalValue, 0.01)
+        assertEquals("12/11/2026", pfrm.dateIso)
+        assertEquals("1656", pfrm.noteNumber)
+
+        val rbhy = sinacorResult.orders.first { it.ticker == "RBHY11" }
+        assertEquals(OperationType.VENDA, rbhy.operationType)
+        assertEquals(2.0, rbhy.quantity, 0.001)
+        assertEquals(88.50, rbhy.unitPrice, 0.001)
+        assertTrue(rbhy.isDayTrade)
+
+        // 2) Synthetic brokerage account statement (Extrato de conta corrente)
+        val statementPage = """
+            Genial Investimentos
+            Extrato de conta corrente
+            Saldo final do período R$ 1.019,04
+            Seg 30 nov 2026
+            Rendimentos em dinheiro - BREXESCTF006 (EXES11) 42,50
+            Dividendos - BRALLDACNOR3 15,80
+            JCP - BRPETRACNPR6 28,10
+            Estorno de dividendos - BRPETRACNPR6 -28,10
+            Operações em bolsa - Nota 1656 -68,50
+            Saldo Em Conta Remunerado 1.019,04
+        """.trimIndent()
+
+        val stmtResult = com.example.domain.model.LocalBrokeragePdfParser.parsePages(listOf(statementPage))
+        org.junit.Assert.assertNotNull(stmtResult)
+        assertEquals("EXTRATO_PROVENTOS", stmtResult!!.documentKind)
+        assertTrue(stmtResult.parsedLocally)
+        assertTrue(stmtResult.isAccountStatement)
+        assertEquals(1019.04, stmtResult.endingCashBalanceBrl ?: 0.0, 0.01)
+        assertEquals(3, stmtResult.orders.size)
+        assertTrue(stmtResult.orders.all { it.operationType == OperationType.PROVENTO && it.dateIso == "30/11/2026" })
+        assertEquals(setOf("EXES11", "ALLD3", "PETR4"), stmtResult.orders.map { it.ticker }.toSet())
+    }
+
+    @Test
+    fun `LocalPdfTextExtractor decodes minimal uncompressed and FlateDecode PDF streams`() {
+        val streamBody = "BT /F1 12 Tf 72 720 Td (NOTA DE NEGOCIACAO 1656) Tj ET"
+        val deflater = java.util.zip.Deflater()
+        deflater.setInput(streamBody.toByteArray(Charsets.ISO_8859_1))
+        deflater.finish()
+        val buf = ByteArray(512)
+        val compressedLen = deflater.deflate(buf)
+        deflater.end()
+        val compressed = buf.copyOf(compressedLen)
+
+        val baos = java.io.ByteArrayOutputStream()
+        fun w(s: String) = baos.write(s.toByteArray(Charsets.ISO_8859_1))
+        w("%PDF-1.4\n")
+        w("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n")
+        w("2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n")
+        w("3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n")
+        w("4 0 obj << /Length ${compressed.size} /Filter /FlateDecode >>\nstream\n")
+        baos.write(compressed)
+        w("\nendstream\nendobj\n%%EOF")
+
+        val pages = com.example.data.importexport.LocalPdfTextExtractor.extractPages(baos.toByteArray())
+        assertEquals(1, pages.size)
+        assertTrue(pages.first().contains("NOTA DE NEGOCIACAO 1656"))
+    }
 }
+
 
 
 

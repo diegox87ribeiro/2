@@ -1868,7 +1868,126 @@ class ConsolidatedReportsRobolectricTest {
         composeRule.onNodeWithTag("retry_same_order_file_button").performClick()
         org.junit.Assert.assertTrue(retriedSameFile)
     }
+
+    @Test
+    fun `OrderScreenshotReviewDialog renders local EXTRATO_PROVENTOS statement, cash balance switch, and commits PROVENTO into Room DividendEventEntity`() =
+        kotlinx.coroutines.runBlocking {
+            val statementResult = com.example.domain.model.OrderScreenshotRecognitionResult(
+                brokerHeader = "GENIAL INVESTIMENTOS",
+                documentKind = "EXTRATO_PROVENTOS",
+                endingCashBalanceBrl = 1019.04,
+                parsedLocally = true,
+                orders = listOf(
+                    com.example.domain.model.RecognizedOrderDraft(
+                        ticker = "EXES11",
+                        operationType = com.example.domain.model.OperationType.PROVENTO,
+                        quantity = 0.0,
+                        unitPrice = 42.50,
+                        totalValue = 42.50,
+                        dateIso = "30/11/2026",
+                        statusLabel = "Recebido",
+                        orderTypeLabel = "Rendimento",
+                        brokerLabel = "GENIAL INVESTIMENTOS",
+                        specificationTitle = "Rendimentos em dinheiro - BREXESCTF006",
+                        marketSegment = "PROVENTOS",
+                        isExecuted = true,
+                        isIncomplete = false,
+                        selected = true
+                    ),
+                    com.example.domain.model.RecognizedOrderDraft(
+                        ticker = "ALLD3",
+                        operationType = com.example.domain.model.OperationType.PROVENTO,
+                        quantity = 0.0,
+                        unitPrice = 15.80,
+                        totalValue = 15.80,
+                        dateIso = "30/11/2026",
+                        statusLabel = "Recebido",
+                        orderTypeLabel = "Dividendo",
+                        brokerLabel = "GENIAL INVESTIMENTOS",
+                        specificationTitle = "Dividendos - BRALLDACNOR3",
+                        marketSegment = "PROVENTOS",
+                        isExecuted = true,
+                        isIncomplete = false,
+                        selected = true
+                    )
+                )
+            )
+
+            var updatedCash: Double? = null
+            var launchedProventos: List<com.example.domain.model.RecognizedOrderDraft> = emptyList()
+            var appliedToPos = true
+
+            composeRule.setContent {
+                InvestAiTheme {
+                    com.example.ui.screens.OrderScreenshotReviewDialog(
+                        state = com.example.domain.model.OrderScreenshotRecognitionState.Review(
+                            result = statementResult,
+                            imageUriString = "content://com.example.test/extrato.pdf"
+                        ),
+                        targetPortfolioType = com.example.domain.model.PortfolioType.REAL,
+                        onDismiss = {},
+                        onPickAnotherImage = {},
+                        onConfirmLaunch = { orders, apply ->
+                            launchedProventos = orders
+                            appliedToPos = apply
+                        },
+                        onUpdateCashBalance = { cash ->
+                            updatedCash = cash
+                        }
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+
+            composeRule.onNodeWithText("Revisar Extrato / Proventos (PDF)").assertExists()
+            composeRule.onNodeWithTag("local_pdf_parsed_badge").assertExists()
+            composeRule.onNodeWithTag("screenshot_apply_cash_switch").assertExists()
+            composeRule.onNodeWithTag("screenshot_apply_positions_switch").assertDoesNotExist()
+            composeRule.onNodeWithTag("confirm_screenshot_orders_button").performClick()
+
+            org.junit.Assert.assertEquals(1019.04, updatedCash ?: 0.0, 0.01)
+            org.junit.Assert.assertEquals(2, launchedProventos.size)
+            org.junit.Assert.assertFalse(appliedToPos)
+
+            // Verifica persistência no Room (PortfolioOperationEntity + DividendEventEntity RECEBIDO + deduplicação)
+            val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
+            val db = androidx.room.Room.inMemoryDatabaseBuilder(
+                context,
+                com.example.data.local.InvestDatabase::class.java
+            ).allowMainThreadQueries().build()
+            try {
+                val prefs = com.example.data.local.PreferencesManager(context)
+                val repo = com.example.data.repository.PortfolioRepository(context, db, prefs)
+                val firstCommit = repo.commitRecognizedScreenshotOrders(
+                    portfolioType = com.example.domain.model.PortfolioType.REAL,
+                    orders = launchedProventos,
+                    applyToPositions = false
+                )
+                org.junit.Assert.assertEquals(2, firstCommit.launchedCount)
+                org.junit.Assert.assertEquals(0, firstCommit.skippedDuplicatesCount)
+                org.junit.Assert.assertTrue(firstCommit.message.contains("2 provento(s)"))
+
+                val savedDividends = db.dividendEventDao().getAllDividendEvents()
+                org.junit.Assert.assertEquals(2, savedDividends.size)
+                org.junit.Assert.assertTrue(
+                    savedDividends.all { it.status == com.example.domain.model.DividendStatus.RECEIVED.name }
+                )
+                org.junit.Assert.assertEquals(setOf("EXES11", "ALLD3"), savedDividends.map { it.assetTicker }.toSet())
+
+                // Reimportação do mesmo extrato ignora duplicados
+                val secondCommit = repo.commitRecognizedScreenshotOrders(
+                    portfolioType = com.example.domain.model.PortfolioType.REAL,
+                    orders = launchedProventos,
+                    applyToPositions = false
+                )
+                org.junit.Assert.assertEquals(0, secondCommit.launchedCount)
+                org.junit.Assert.assertEquals(2, secondCommit.skippedDuplicatesCount)
+            } finally {
+                db.close()
+            }
+        }
 }
+
 
 
 

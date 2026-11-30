@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.util.Log
+import com.example.ai.GeminiResilience
 import com.example.domain.model.AssetAuditJsonCodec
 import com.example.domain.model.CloudAsset
 import com.example.domain.model.FirestoreAssetAuditSummary
@@ -15,6 +16,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Serviço dedicado que lê um ativo selecionado diretamente do Cloud Firestore
@@ -92,17 +94,20 @@ class GeminiFirestoreAssetAuditService(
         )
     }
 
-    private val auditModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = modelName,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = auditResponseSchema
-                temperature = 0.2f
-            },
-            systemInstruction = auditSystemInstruction
-        )
-    }
+    private val auditModelsById = ConcurrentHashMap<String, GenerativeModel>()
+
+    private fun getOrCreateAuditModel(activeModelId: String): GenerativeModel =
+        auditModelsById.getOrPut(activeModelId) {
+            Firebase.ai.generativeModel(
+                modelName = activeModelId,
+                generationConfig = generationConfig {
+                    responseMimeType = "application/json"
+                    responseSchema = auditResponseSchema
+                    temperature = 0.2f
+                },
+                systemInstruction = auditSystemInstruction
+            )
+        }
 
     suspend fun analyzeFirestoreAsset(
         assetId: String,
@@ -128,8 +133,12 @@ class GeminiFirestoreAssetAuditService(
 
         val prompt = buildExecutiveAuditPrompt(cloudAsset, relatedInsights)
         return try {
+            var usedModelId = modelName
             val response = withTimeout(AUDIT_TIMEOUT_MS) {
-                auditModel.generateContent(prompt)
+                GeminiResilience.executeWithFallback(modelName) { candidateModel ->
+                    usedModelId = candidateModel
+                    getOrCreateAuditModel(candidateModel).generateContent(prompt)
+                }
             }
             val rawJson = response.text?.trim()
                 ?: return Result.failure(IllegalStateException("Gemini retornou resposta vazia para a auditoria de ${cloudAsset.ticker}."))
@@ -139,7 +148,7 @@ class GeminiFirestoreAssetAuditService(
                 jsonText = rawJson,
                 auditId = auditId,
                 asset = cloudAsset,
-                modelName = modelName
+                modelName = usedModelId
             )
 
             if (persistAuditToFirestore) {

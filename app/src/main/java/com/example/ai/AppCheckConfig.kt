@@ -418,14 +418,26 @@ private fun resolveRecaptchaSiteKey(context: Context): String? {
 
 fun formatFirebaseAiError(error: Throwable, fallback: String): String {
     val raw = error.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback
-    return if (isAppCheckRelatedError(raw)) {
-        if (BuildConfig.DEBUG) {
-            "$raw\n\nEste APK está em modo Debug: cadastre o Token de Depuração do App Check exibido abaixo no Firebase Console (App Check > Apps > Gerenciar tokens de depuração) ou cole um token já cadastrado e toque em Validar."
-        } else {
-            "$raw\n\nDica App Check: verifique sua conexão com a internet e o Google Play Services atualizado (atestação reCAPTCHA Enterprise) ou reabra o app e tente novamente."
+    return when {
+        isAppCheckRelatedError(raw) -> {
+            if (BuildConfig.DEBUG) {
+                "$raw\n\nEste APK está em modo Debug: cadastre o Token de Depuração do App Check exibido abaixo no Firebase Console (App Check > Apps > Gerenciar tokens de depuração) ou cole um token já cadastrado e toque em Validar."
+            } else {
+                "$raw\n\nDica App Check: verifique sua conexão com a internet e o Google Play Services atualizado (atestação reCAPTCHA Enterprise) ou reabra o app e tente novamente."
+            }
         }
-    } else {
-        raw
+        GeminiResilience.isQuotaExceededError(error) -> {
+            val retryHint = GeminiResilience.extractFriendlyRetryHint(raw)
+                ?.let { " A cota gratuita deve renovar em cerca de $it." }
+                .orEmpty()
+            "Limite diário da cota gratuita do Gemini atingido neste projeto Firebase.$retryHint\n\n" +
+                "Dica: Notas de Corretagem e Extratos em PDF com texto selecionável (como os da Genial/SINACOR) são lidos localmente sem consumir cota da IA. " +
+                "Para prints/fotos quando a cota acabar, aguarde a renovação diária ou ative o plano Blaze no Firebase.\n\nDetalhe técnico: $raw"
+        }
+        GeminiResilience.isHighDemandOrTransientError(error) -> {
+            "Os servidores do Gemini estão com alta demanda momentânea (instabilidade temporária). Aguarde alguns segundos e toque em \"Tentar Novamente\".\n\nDetalhe técnico: $raw"
+        }
+        else -> raw
     }
 }
 

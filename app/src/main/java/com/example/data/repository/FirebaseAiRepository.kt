@@ -1,5 +1,6 @@
 package com.example.data.repository
 
+import com.example.ai.GeminiResilience
 import com.example.domain.model.AiAgentRole
 import com.example.domain.model.AiConclusion
 import com.example.domain.model.AiRecommendation
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Implementação oficial usando Firebase AI Logic (`Firebase.ai`) com suporte a:
@@ -66,75 +68,49 @@ class FirebaseAiRepository : AiRepository {
         )
     }
 
-    private val model by lazy {
-        Firebase.ai.generativeModel(
-            modelName = GeminiTaskModel.GENERAL.modelId,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = recommendationSchema
-                temperature = 0.25f
-            },
-            systemInstruction = baseSystemInstruction
-        )
-    }
+    private val recommendationModelsById = ConcurrentHashMap<String, GenerativeModel>()
+    private val chatModelsByKey = ConcurrentHashMap<String, GenerativeModel>()
+    private val audioModelsById = ConcurrentHashMap<String, GenerativeModel>()
 
-    private val generalChatModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = GeminiTaskModel.GENERAL.modelId,
-            generationConfig = generationConfig { temperature = 0.35f },
-            systemInstruction = baseSystemInstruction
-        )
-    }
+    private fun getOrCreateRecommendationModel(modelId: String): GenerativeModel =
+        recommendationModelsById.getOrPut(modelId) {
+            Firebase.ai.generativeModel(
+                modelName = modelId,
+                generationConfig = generationConfig {
+                    responseMimeType = "application/json"
+                    responseSchema = recommendationSchema
+                    temperature = 0.25f
+                },
+                systemInstruction = baseSystemInstruction
+            )
+        }
 
-    private val fastChatModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = GeminiTaskModel.FAST.modelId,
-            generationConfig = generationConfig { temperature = 0.3f },
-            systemInstruction = baseSystemInstruction
-        )
-    }
+    private fun getOrCreateChatModel(modelId: String, useGoogleSearch: Boolean): GenerativeModel =
+        chatModelsByKey.getOrPut("$modelId|$useGoogleSearch") {
+            val temp = if (modelId == GeminiTaskModel.FAST.modelId) 0.3f else 0.35f
+            if (useGoogleSearch) {
+                Firebase.ai.generativeModel(
+                    modelName = modelId,
+                    generationConfig = generationConfig { temperature = temp },
+                    tools = listOf(Tool.googleSearch()),
+                    systemInstruction = baseSystemInstruction
+                )
+            } else {
+                Firebase.ai.generativeModel(
+                    modelName = modelId,
+                    generationConfig = generationConfig { temperature = temp },
+                    systemInstruction = baseSystemInstruction
+                )
+            }
+        }
 
-    private val deepChatModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = GeminiTaskModel.DEEP_REASONING.modelId,
-            generationConfig = generationConfig { temperature = 0.25f },
-            systemInstruction = baseSystemInstruction
-        )
-    }
-
-    private val generalSearchChatModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = GeminiTaskModel.GENERAL.modelId,
-            generationConfig = generationConfig { temperature = 0.3f },
-            tools = listOf(Tool.googleSearch()),
-            systemInstruction = baseSystemInstruction
-        )
-    }
-
-    private val fastSearchChatModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = GeminiTaskModel.FAST.modelId,
-            generationConfig = generationConfig { temperature = 0.25f },
-            tools = listOf(Tool.googleSearch()),
-            systemInstruction = baseSystemInstruction
-        )
-    }
-
-    private val deepSearchChatModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = GeminiTaskModel.DEEP_REASONING.modelId,
-            generationConfig = generationConfig { temperature = 0.25f },
-            tools = listOf(Tool.googleSearch()),
-            systemInstruction = baseSystemInstruction
-        )
-    }
-
-    private val audioTranscriptionModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = GeminiTaskModel.GENERAL.modelId,
-            generationConfig = generationConfig { temperature = 0.1f }
-        )
-    }
+    private fun getOrCreateAudioModel(modelId: String): GenerativeModel =
+        audioModelsById.getOrPut(modelId) {
+            Firebase.ai.generativeModel(
+                modelName = modelId,
+                generationConfig = generationConfig { temperature = 0.1f }
+            )
+        }
 
     override suspend fun transcribeAudio(
         audioBytes: ByteArray,
@@ -148,7 +124,9 @@ class FirebaseAiRepository : AiRepository {
                     "sem comentários extras ou marcações."
             )
         }
-        val response = audioTranscriptionModel.generateContent(prompt)
+        val response = GeminiResilience.executeWithFallback(GeminiTaskModel.GENERAL.modelId) { modelId ->
+            getOrCreateAudioModel(modelId).generateContent(prompt)
+        }
         return response.text?.trim()?.takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("Não foi possível transcrever fala compreensível no áudio gravado.")
     }
@@ -162,20 +140,9 @@ class FirebaseAiRepository : AiRepository {
         hhiReport: HhiRiskReport,
         includePersonalPortfolio: Boolean,
         useGoogleSearch: Boolean
-    ): Flow<String> = flow {
-        val activeModel = if (useGoogleSearch) {
-            when (modelOption) {
-                GeminiTaskModel.GENERAL -> generalSearchChatModel
-                GeminiTaskModel.FAST -> fastSearchChatModel
-                GeminiTaskModel.DEEP_REASONING -> deepSearchChatModel
-            }
-        } else {
-            when (modelOption) {
-                GeminiTaskModel.GENERAL -> generalChatModel
-                GeminiTaskModel.FAST -> fastChatModel
-                GeminiTaskModel.DEEP_REASONING -> deepChatModel
-            }
-        }
+    ): Flow<String> = GeminiResilience.streamWithFallback(modelOption.modelId) { modelId ->
+        flow {
+            val activeModel = getOrCreateChatModel(modelId, useGoogleSearch)
 
         val roleInstruction = when (role) {
             AiAgentRole.ANALISTA ->
@@ -235,14 +202,15 @@ class FirebaseAiRepository : AiRepository {
             }
         }
 
-        if (useGoogleSearch && groundingSources.isNotEmpty()) {
-            val sourcesBlock = buildString {
-                append("\n\nFontes consultadas (Google Search):")
-                groundingSources.entries.take(5).forEach { (uri, title) ->
-                    append("\n• $title ($uri)")
+            if (useGoogleSearch && groundingSources.isNotEmpty()) {
+                val sourcesBlock = buildString {
+                    append("\n\nFontes consultadas (Google Search):")
+                    groundingSources.entries.take(5).forEach { (uri, title) ->
+                        append("\n• $title ($uri)")
+                    }
                 }
+                emit(sourcesBlock)
             }
-            emit(sourcesBlock)
         }
     }
 
@@ -297,7 +265,9 @@ class FirebaseAiRepository : AiRepository {
             Pergunta/Foco adicional do usuário: ${customPrompt.ifBlank { "Análise completa conforme seu papel." }}
         """.trimIndent()
 
-        val response = model.generateContent(prompt)
+        val response = GeminiResilience.executeWithFallback(GeminiTaskModel.GENERAL.modelId) { modelId ->
+            getOrCreateRecommendationModel(modelId).generateContent(prompt)
+        }
         val jsonText = response.text ?: throw IllegalStateException("O modelo Gemini retornou resposta vazia.")
         val json = JSONObject(jsonText)
 

@@ -1235,18 +1235,6 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun recognizeOrderScreenshot(uri: Uri) {
-        val app = getApplication<Application>()
-        val firebaseReady = runCatching {
-            FirebaseApp.getApps(app).isNotEmpty() || FirebaseApp.initializeApp(app) != null
-        }.getOrDefault(false)
-        if (!firebaseReady) {
-            _orderScreenshotState.value = OrderScreenshotRecognitionState.Error(
-                message = "A leitura de notas de corretagem (PDF) e prints por IA requer Firebase AI Logic ativo neste aplicativo.",
-                lastImageUriString = uri.toString()
-            )
-            return
-        }
-
         viewModelScope.launch {
             var isPdf = false
             _orderScreenshotState.value = OrderScreenshotRecognitionState.Analyzing(
@@ -1257,18 +1245,18 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
                 isPdf = loadedDocument.isPdf
                 _orderScreenshotState.value = OrderScreenshotRecognitionState.Analyzing(
                     statusLabel = if (isPdf) {
-                        "Lendo Nota de Corretagem (PDF) com Gemini..."
+                        "Lendo documento PDF (Nota de Corretagem / Extrato)..."
                     } else {
                         "Analisando print de ordens com Gemini..."
                     }
                 )
                 val result = orderScreenshotRecognizer.recognizeLoadedDocument(loadedDocument)
-                if (result.orders.isEmpty()) {
+                if (result.orders.isEmpty() && result.endingCashBalanceBrl == null) {
                     val hint = result.warnings.firstOrNull()
                         ?: if (isPdf) {
-                            "Nenhuma operação de compra ou venda foi encontrada neste PDF. Selecione uma Nota de Corretagem SINACOR (B3 ou BM&F) válida."
+                            "Nenhuma operação ou provento foi encontrado neste PDF. Selecione uma Nota de Corretagem SINACOR (B3/BM&F) ou Extrato de Conta Corrente válido."
                         } else {
-                            "Nenhuma ordem de compra ou venda foi identificada neste print. Envie uma captura de Ordens Executadas ou uma Nota de Corretagem em PDF."
+                            "Nenhuma ordem de compra ou venda foi identificada neste print. Envie uma captura de Ordens Executadas ou um PDF de Nota/Extrato."
                         }
                     _orderScreenshotState.value = OrderScreenshotRecognitionState.Error(
                         message = hint,
@@ -1284,7 +1272,7 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
                 Log.w("InvestViewModel", "Timeout ao analisar nota/print de ordens", e)
                 _orderScreenshotState.value = OrderScreenshotRecognitionState.Error(
                     message = if (isPdf) {
-                        "Tempo esgotado ao ler a Nota de Corretagem PDF (120s). Para arquivos muito longos, tente novamente ou divida por período."
+                        "Tempo esgotado ao ler o PDF (120s). Para arquivos muito longos, tente novamente ou divida por período."
                     } else {
                         "Tempo esgotado ao analisar o print (60s). Verifique sua conexão e tente novamente."
                     },
@@ -1298,9 +1286,9 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
                     message = formatFirebaseAiError(
                         e,
                         if (isPdf) {
-                            "Não foi possível interpretar a Nota de Corretagem PDF selecionada. Verifique se o PDF não está protegido por senha."
+                            "Não foi possível interpretar o PDF selecionado. Verifique se o arquivo não está protegido por senha."
                         } else {
-                            "Não foi possível ler as ordens do arquivo selecionado. Tente novamente com um PDF de Nota de Corretagem ou print nítido (PNG/JPG/WEBP/HEIC)."
+                            "Não foi possível ler as ordens do arquivo selecionado. Tente novamente com um PDF de Nota/Extrato ou print nítido (PNG/JPG/WEBP/HEIC)."
                         }
                     ),
                     lastImageUriString = uri.toString()

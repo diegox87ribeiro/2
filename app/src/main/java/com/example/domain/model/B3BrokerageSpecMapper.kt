@@ -43,8 +43,10 @@ object B3BrokerageSpecMapper {
     private val FUND_SPEC_ALIASES: List<Pair<String, String>> = listOf(
         "HECTARE" to "HCTR11",
         "DEVANT" to "DEVA11",
-        "BTG AGRO" to "BTAG11",
+        "FII BTG AGRO" to "BTAL11",
+        "BTG AGRO LOG" to "BTAL11",
         "FIAGRO BTAG" to "BTAG11",
+        "FIAGRO BTG AGRO" to "BTAG11",
         "MAUA RE" to "MCRE11",
         "MAUA RECEB" to "MCCI11",
         "RIZA AKN" to "RZAK11",
@@ -57,7 +59,9 @@ object B3BrokerageSpecMapper {
         "EQI RECE" to "EQIR11",
         "FIAGRO ECO" to "EGAF11",
         "ECOAGRO" to "EGAF11",
-        "RB YIELD" to "RBRI11",
+        "RB YIELD" to "RBHY11",
+        "RB HIGH YIELD" to "RBHY11",
+        "KINEA OPORT" to "KOPA11",
         "RB REND" to "RBRR11",
         "RBR REND" to "RBRR11",
         "RBR ALPHA" to "RBRF11",
@@ -209,8 +213,39 @@ object B3BrokerageSpecMapper {
         "CCRO" to EquityShareClasses(on = "CCRO3"),
         "MOTIVA" to EquityShareClasses(on = "MOTV3"),
         "ECO RODOVIAS" to EquityShareClasses(on = "ECOR3"),
+        "PROFARMA" to EquityShareClasses(on = "PFRM3"),
+        "ALLIED" to EquityShareClasses(on = "ALLD3"),
         "B3" to EquityShareClasses(on = "B3SA3")
     )
+
+    private val B3_ISIN_REGEX = Regex("""\bBR([A-Z0-9]{4})([A-Z]{3})([A-Z0-9]{2})\d\b""")
+
+    /**
+     * Decodifica um código ISIN brasileiro da B3 (ex.: `BRCURYACNOR3` -> `CURY3`,
+     * `BRPETRACNPR6` -> `PETR4`, `BREXESCTF006` -> `EXES11`, `BRALLDACNOR3` -> `ALLD3`)
+     * para o ticker oficial negociado na B3.
+     */
+    fun resolveIsin(raw: String): String? {
+        val upper = raw.trim().uppercase()
+        val match = B3_ISIN_REGEX.find(upper) ?: return null
+        val root = match.groupValues[1]
+        val typeCode = match.groupValues[2]
+        val classCode = match.groupValues[3]
+        return when (typeCode) {
+            "CTF", "CDA", "UNT", "CDI", "REC" -> "${root}11"
+            "BDR" -> "${root}34"
+            "ACN" -> when (classCode) {
+                "OR" -> "${root}3"
+                "PR" -> "${root}4"
+                "PA" -> "${root}5"
+                "PB" -> "${root}6"
+                "PC" -> "${root}7"
+                "PD" -> "${root}8"
+                else -> "${root}3"
+            }
+            else -> null
+        }
+    }
 
     fun isFuturesTicker(ticker: String): Boolean {
         val clean = normalizeRawToken(ticker)
@@ -230,6 +265,9 @@ object B3BrokerageSpecMapper {
      * `specificationTitle` da nota SINACOR (ex.: "ALLOS ON ED NM", "FII IRIM CI", "WIN Z26").
      */
     fun resolveTicker(rawTicker: String, specificationTitle: String = ""): String {
+        resolveIsin(rawTicker)?.let { return it }
+        resolveIsin(specificationTitle)?.let { return it }
+
         val sanitizedRaw = stripFractionalSuffix(normalizeRawToken(rawTicker))
         if (isValidB3Ticker(sanitizedRaw)) {
             return sanitizedRaw

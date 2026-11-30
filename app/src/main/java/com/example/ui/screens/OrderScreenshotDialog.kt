@@ -107,30 +107,37 @@ private data class EditableOrderUiRow(
     val isDayTrade: Boolean = false,
     val feesBrl: Double = 0.0
 ) {
+    val isProvento: Boolean
+        get() = operationType == OperationType.PROVENTO
+
     val isFuturesContract: Boolean
-        get() = marketSegment.equals("BMF_FUTUROS", ignoreCase = true) ||
-            B3BrokerageSpecMapper.isFuturesTicker(ticker)
+        get() = !isProvento && (marketSegment.equals("BMF_FUTUROS", ignoreCase = true) ||
+            B3BrokerageSpecMapper.isFuturesTicker(ticker))
 
     fun parseQuantity(): Double = parseDecimalPtBr(quantityText)
     fun parseUnitPrice(): Double = parseDecimalPtBr(unitPriceText)
     fun parseTotalValue(): Double = parseDecimalPtBr(totalValueText)
 
-    fun computedTotal(): Double = if (isFuturesContract) {
+    fun computedTotal(): Double = if (isProvento || isFuturesContract) {
         parseTotalValue().coerceAtLeast(0.0)
     } else {
         (parseQuantity() * parseUnitPrice()).coerceAtLeast(0.0)
     }
 
-    fun isValidForLaunch(): Boolean = if (isFuturesContract) {
-        ticker.trim().length >= 4 && parseQuantity() > 0.0 && (parseUnitPrice() > 0.0 || parseTotalValue() > 0.0)
-    } else {
-        ticker.trim().length >= 4 && parseQuantity() > 0.0 && parseUnitPrice() > 0.0
+    fun isValidForLaunch(): Boolean = when {
+        isProvento -> ticker.trim().length >= 4 && parseTotalValue() > 0.0
+        isFuturesContract -> ticker.trim().length >= 4 && parseQuantity() > 0.0 && (parseUnitPrice() > 0.0 || parseTotalValue() > 0.0)
+        else -> ticker.trim().length >= 4 && parseQuantity() > 0.0 && parseUnitPrice() > 0.0
     }
 
     fun toDraft(): RecognizedOrderDraft {
         val qty = parseQuantity()
-        val price = parseUnitPrice()
         val total = computedTotal()
+        val price = if (isProvento) {
+            if (qty > 0.0) total / qty else total
+        } else {
+            parseUnitPrice()
+        }
         return RecognizedOrderDraft(
             id = id,
             ticker = ticker.trim().uppercase(),
@@ -183,7 +190,8 @@ fun OrderScreenshotReviewDialog(
     onDismiss: () -> Unit,
     onPickAnotherImage: () -> Unit,
     onConfirmLaunch: (orders: List<RecognizedOrderDraft>, applyToPositions: Boolean) -> Unit,
-    onRetryLastFile: (() -> Unit)? = null
+    onRetryLastFile: (() -> Unit)? = null,
+    onUpdateCashBalance: ((Double) -> Unit)? = null
 ) {
     if (state is OrderScreenshotRecognitionState.Idle) return
 
@@ -222,7 +230,8 @@ fun OrderScreenshotReviewDialog(
                         targetPortfolioType = targetPortfolioType,
                         onPickAnotherImage = onPickAnotherImage,
                         onDismiss = onDismiss,
-                        onConfirmLaunch = onConfirmLaunch
+                        onConfirmLaunch = onConfirmLaunch,
+                        onUpdateCashBalance = onUpdateCashBalance
                     )
                 }
 
@@ -360,7 +369,8 @@ private fun ReviewScreenshotOrdersContent(
     targetPortfolioType: PortfolioType,
     onPickAnotherImage: () -> Unit,
     onDismiss: () -> Unit,
-    onConfirmLaunch: (orders: List<RecognizedOrderDraft>, applyToPositions: Boolean) -> Unit
+    onConfirmLaunch: (orders: List<RecognizedOrderDraft>, applyToPositions: Boolean) -> Unit,
+    onUpdateCashBalance: ((Double) -> Unit)? = null
 ) {
     val result = state.result
     val editableRows = remember(state.imageUriString, result.orders) {
@@ -393,7 +403,13 @@ private fun ReviewScreenshotOrdersContent(
             )
         }
     }
-    var applyToPositions by remember { mutableStateOf(true) }
+    val allProventos = editableRows.isNotEmpty() && editableRows.all { it.isProvento }
+    var applyToPositions by remember(result.isAccountStatement, allProventos) {
+        mutableStateOf(!result.isAccountStatement && !allProventos)
+    }
+    var applyCashBalance by remember(result.endingCashBalanceBrl, result.isAccountStatement) {
+        mutableStateOf(result.endingCashBalanceBrl != null && result.isAccountStatement)
+    }
 
     val selectedValidDrafts = editableRows
         .filter { it.selected && it.isValidForLaunch() }
@@ -402,12 +418,14 @@ private fun ReviewScreenshotOrdersContent(
     val totalSelectedBrl = selectedValidDrafts.sumOf { it.computedTotalValue }
     val allSelected = editableRows.isNotEmpty() && editableRows.all { it.selected }
     val hasFutures = editableRows.any { it.isFuturesContract }
+    val canUpdateCash = applyCashBalance && result.endingCashBalanceBrl != null && onUpdateCashBalance != null
+    val canConfirm = selectedValidDrafts.isNotEmpty() || canUpdateCash
     val todayBr = remember { SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).format(Date()) }
 
-    val dialogTitle = if (result.isBrokerageNote) {
-        "Revisar Nota de Corretagem (PDF)"
-    } else {
-        "Revisar Ordens do Print"
+    val dialogTitle = when {
+        result.isAccountStatement -> "Revisar Extrato / Proventos (PDF)"
+        result.isBrokerageNote -> "Revisar Nota de Corretagem (PDF)"
+        else -> "Revisar Ordens do Print"
     }
 
     Column(
@@ -425,7 +443,11 @@ private fun ReviewScreenshotOrdersContent(
                 modifier = Modifier.weight(1f)
             ) {
                 Icon(
-                    imageVector = if (result.isBrokerageNote) Icons.Default.Description else Icons.Default.DocumentScanner,
+                    imageVector = if (result.isBrokerageNote || result.isAccountStatement) {
+                        Icons.Default.Description
+                    } else {
+                        Icons.Default.DocumentScanner
+                    },
                     contentDescription = null,
                     tint = EmeraldPrimary,
                     modifier = Modifier.size(22.dp)
@@ -467,13 +489,16 @@ private fun ReviewScreenshotOrdersContent(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (result.isBrokerageNote) {
+            if (result.isBrokerageNote || result.isAccountStatement || result.parsedLocally) {
                 BrokerageNoteSummaryCard(
                     documentKind = result.documentKind,
                     notesCount = result.notesCount,
                     operationsCount = editableRows.size,
                     totalFeesBrl = result.totalFeesBrl,
-                    totalNetSettlementBrl = result.totalNetSettlementBrl
+                    totalNetSettlementBrl = result.totalNetSettlementBrl,
+                    endingCashBalanceBrl = result.endingCashBalanceBrl,
+                    parsedLocally = result.parsedLocally,
+                    totalProventosBrl = editableRows.filter { it.isProvento }.sumOf { it.computedTotal() }
                 )
             }
 
@@ -510,40 +535,77 @@ private fun ReviewScreenshotOrdersContent(
                 }
             }
 
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = CardElevated,
-                border = BorderStroke(1.dp, SubtleBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+            if (result.endingCashBalanceBrl != null && onUpdateCashBalance != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = CardElevated,
+                    border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Atualizar posição e preço médio",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = if (hasFutures) {
-                                "Atualiza ações/FIIs na ${targetPortfolioType.label}; contratos futuros BM&F ficam apenas no histórico."
-                            } else {
-                                "Recalcula quantidade e PM automaticamente na ${targetPortfolioType.label}"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Atualizar saldo em caixa",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Definir caixa da ${targetPortfolioType.label} para ${formatBrl(result.endingCashBalanceBrl)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = EmeraldPrimary
+                            )
+                        }
+                        Switch(
+                            checked = applyCashBalance,
+                            onCheckedChange = { applyCashBalance = it },
+                            modifier = Modifier.testTag("screenshot_apply_cash_switch")
                         )
                     }
-                    Switch(
-                        checked = applyToPositions,
-                        onCheckedChange = { applyToPositions = it },
-                        modifier = Modifier.testTag("screenshot_apply_positions_switch")
-                    )
+                }
+            }
+
+            if (!result.isAccountStatement && !allProventos) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = CardElevated,
+                    border = BorderStroke(1.dp, SubtleBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Atualizar posição e preço médio",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = if (hasFutures) {
+                                    "Atualiza ações/FIIs na ${targetPortfolioType.label}; contratos futuros BM&F ficam apenas no histórico."
+                                } else {
+                                    "Recalcula quantidade e PM automaticamente na ${targetPortfolioType.label}"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = applyToPositions,
+                            onCheckedChange = { applyToPositions = it },
+                            modifier = Modifier.testTag("screenshot_apply_positions_switch")
+                        )
+                    }
                 }
             }
 
@@ -580,7 +642,11 @@ private fun ReviewScreenshotOrdersContent(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "Nenhuma ordem listada. Adicione uma ordem abaixo ou selecione outra nota/print.",
+                        text = if (result.isAccountStatement) {
+                            "Nenhum provento listado neste extrato. Você pode aplicar o saldo em caixa acima ou selecionar outro arquivo."
+                        } else {
+                            "Nenhuma ordem listada. Adicione uma ordem abaixo ou selecione outra nota/print."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
                         modifier = Modifier.padding(14.dp)
@@ -607,19 +673,20 @@ private fun ReviewScreenshotOrdersContent(
                             EditableOrderUiRow(
                                 id = java.util.UUID.randomUUID().toString(),
                                 ticker = "",
-                                operationType = OperationType.COMPRA,
+                                operationType = if (result.isAccountStatement) OperationType.PROVENTO else OperationType.COMPRA,
                                 quantityText = "",
                                 unitPriceText = "",
                                 totalValueText = "",
                                 dateIso = todayBr,
                                 timeLabel = "",
-                                statusLabel = "Manual",
-                                orderTypeLabel = "Limite",
+                                statusLabel = if (result.isAccountStatement) "Recebido" else "Manual",
+                                orderTypeLabel = if (result.isAccountStatement) "Dividendo" else "Limite",
                                 brokerLabel = result.brokerHeader,
                                 isExecuted = true,
                                 isIncomplete = false,
                                 selected = true,
-                                notes = "Adicionada na revisão"
+                                notes = "Adicionada na revisão",
+                                marketSegment = if (result.isAccountStatement) "PROVENTOS" else "VISTA"
                             )
                         )
                     },
@@ -630,7 +697,7 @@ private fun ReviewScreenshotOrdersContent(
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Adicionar Ordem")
+                    Text(if (result.isAccountStatement) "Adicionar Provento" else "Adicionar Ordem")
                 }
                 OutlinedButton(
                     onClick = onPickAnotherImage,
@@ -641,7 +708,7 @@ private fun ReviewScreenshotOrdersContent(
                 ) {
                     Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(if (result.isBrokerageNote) "Outra Nota/Print" else "Trocar Print")
+                    Text(if (result.isBrokerageNote || result.isAccountStatement) "Outro Arquivo" else "Trocar Print")
                 }
             }
         }
@@ -652,7 +719,11 @@ private fun ReviewScreenshotOrdersContent(
 
         if (selectedInvalidCount > 0) {
             Text(
-                text = "$selectedInvalidCount ordem(ns) marcada(s) ainda estão sem ticker, quantidade ou preço válidos.",
+                text = if (allProventos) {
+                    "$selectedInvalidCount provento(s) marcado(s) ainda estão sem ativo ou valor recebido válido."
+                } else {
+                    "$selectedInvalidCount ordem(ns) marcada(s) ainda estão sem ticker, quantidade ou preço válidos."
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = AmberGold
             )
@@ -666,7 +737,11 @@ private fun ReviewScreenshotOrdersContent(
         ) {
             Column {
                 Text(
-                    text = "${selectedValidDrafts.size} ordem(ns) pronta(s)",
+                    text = if (allProventos || result.isAccountStatement) {
+                        "${selectedValidDrafts.size} provento(s) pronto(s)"
+                    } else {
+                        "${selectedValidDrafts.size} ordem(ns) pronta(s)"
+                    },
                     style = MaterialTheme.typography.labelMedium,
                     color = TextSecondary
                 )
@@ -685,9 +760,16 @@ private fun ReviewScreenshotOrdersContent(
                 }
                 Button(
                     onClick = {
-                        onConfirmLaunch(selectedValidDrafts, applyToPositions)
+                        if (canUpdateCash) {
+                            onUpdateCashBalance?.invoke(result.endingCashBalanceBrl!!)
+                        }
+                        if (selectedValidDrafts.isNotEmpty()) {
+                            onConfirmLaunch(selectedValidDrafts, applyToPositions && !allProventos)
+                        } else {
+                            onDismiss()
+                        }
                     },
-                    enabled = selectedValidDrafts.isNotEmpty(),
+                    enabled = canConfirm,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = EmeraldPrimary,
                         contentColor = EmeraldOnPrimary
@@ -698,7 +780,13 @@ private fun ReviewScreenshotOrdersContent(
                 ) {
                     Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Lançar (${selectedValidDrafts.size})")
+                    Text(
+                        if (selectedValidDrafts.isNotEmpty()) {
+                            "Lançar (${selectedValidDrafts.size})"
+                        } else {
+                            "Aplicar Caixa"
+                        }
+                    )
                 }
             }
         }
@@ -712,11 +800,23 @@ private fun BrokerageNoteSummaryCard(
     notesCount: Int,
     operationsCount: Int,
     totalFeesBrl: Double,
-    totalNetSettlementBrl: Double?
+    totalNetSettlementBrl: Double?,
+    endingCashBalanceBrl: Double? = null,
+    parsedLocally: Boolean = false,
+    totalProventosBrl: Double = 0.0
 ) {
     val isBmf = documentKind.equals("NOTA_BMF", ignoreCase = true)
-    val badgeColor = if (isBmf) VioletAccent else ElectricCyan
-    val segmentLabel = if (isBmf) "BM&F • Derivativos Futuros" else "B3 RV • Ações / FIIs / FIAGROs"
+    val isStatement = documentKind.equals("EXTRATO_PROVENTOS", ignoreCase = true)
+    val badgeColor = when {
+        isStatement -> EmeraldPrimary
+        isBmf -> VioletAccent
+        else -> ElectricCyan
+    }
+    val segmentLabel = when {
+        isStatement -> "Extrato • Proventos e Caixa"
+        isBmf -> "BM&F • Derivativos Futuros"
+        else -> "B3 RV • Ações / FIIs / FIAGROs"
+    }
 
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -746,7 +846,22 @@ private fun BrokerageNoteSummaryCard(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
-                if (notesCount > 0) {
+                if (parsedLocally) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = EmeraldContainer.copy(alpha = 0.65f),
+                        modifier = Modifier.testTag("local_pdf_parsed_badge")
+                    ) {
+                        Text(
+                            text = "Leitura Local (sem cota IA)",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = EmeraldPrimary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+                if (notesCount > 0 && !isStatement) {
                     Surface(
                         shape = RoundedCornerShape(6.dp),
                         color = EmeraldContainer.copy(alpha = 0.5f)
@@ -761,13 +876,25 @@ private fun BrokerageNoteSummaryCard(
                 }
             }
             Text(
-                text = buildString {
-                    append("$operationsCount operação(ões) consolidada(s)")
-                    if (totalFeesBrl > 0.0) {
-                        append(" • Taxas/Custos: ${formatBrl(totalFeesBrl)}")
+                text = if (isStatement) {
+                    buildString {
+                        append("$operationsCount provento(s) identificado(s)")
+                        if (totalProventosBrl > 0.0) {
+                            append(" • Total: ${formatBrl(totalProventosBrl)}")
+                        }
+                        if (endingCashBalanceBrl != null) {
+                            append(" • Saldo final: ${formatBrl(endingCashBalanceBrl)}")
+                        }
                     }
-                    if (totalNetSettlementBrl != null) {
-                        append(" • Líquido: ${formatBrl(totalNetSettlementBrl)}")
+                } else {
+                    buildString {
+                        append("$operationsCount operação(ões) consolidada(s)")
+                        if (totalFeesBrl > 0.0) {
+                            append(" • Taxas/Custos: ${formatBrl(totalFeesBrl)}")
+                        }
+                        if (totalNetSettlementBrl != null) {
+                            append(" • Líquido: ${formatBrl(totalNetSettlementBrl)}")
+                        }
                     }
                 },
                 style = MaterialTheme.typography.bodySmall,
@@ -786,7 +913,12 @@ private fun RecognizedOrderEditableCard(
     onRemove: () -> Unit
 ) {
     val isBuy = row.operationType == OperationType.COMPRA
-    val sideColor = if (isBuy) EmeraldPrimary else CoralRed
+    val isProvento = row.isProvento
+    val sideColor = when {
+        isProvento -> EmeraldPrimary
+        isBuy -> EmeraldPrimary
+        else -> CoralRed
+    }
     val needsAttention = row.isIncomplete || !row.isValidForLaunch() || !row.isExecuted
     val borderColor = when {
         row.selected && row.isValidForLaunch() -> sideColor.copy(alpha = 0.55f)
@@ -839,6 +971,20 @@ private fun RecognizedOrderEditableCard(
                                 color = if (needsAttention) AmberGold else EmeraldPrimary,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
+                        }
+                        if (isProvento && row.orderTypeLabel.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = ElectricCyan.copy(alpha = 0.16f)
+                            ) {
+                                Text(
+                                    text = row.orderTypeLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ElectricCyan,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                )
+                            }
                         }
                         if (row.noteNumber.isNotBlank()) {
                             Surface(
@@ -906,7 +1052,11 @@ private fun RecognizedOrderEditableCard(
 
             if (row.specificationTitle.isNotBlank()) {
                 Text(
-                    text = "Especificação SINACOR: ${row.specificationTitle}",
+                    text = if (isProvento) {
+                        "Lançamento do Extrato: ${row.specificationTitle}"
+                    } else {
+                        "Especificação SINACOR: ${row.specificationTitle}"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = ElectricCyan
                 )
@@ -927,56 +1077,100 @@ private fun RecognizedOrderEditableCard(
                         .weight(1f)
                         .testTag("screenshot_order_ticker_$index")
                 )
-                FilterChip(
-                    selected = isBuy,
-                    onClick = { onUpdate(row.copy(operationType = OperationType.COMPRA)) },
-                    label = { Text("Compra") },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = EmeraldContainer,
-                        selectedLabelColor = EmeraldPrimary
-                    ),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("screenshot_order_buy_$index")
-                )
-                FilterChip(
-                    selected = !isBuy,
-                    onClick = { onUpdate(row.copy(operationType = OperationType.VENDA)) },
-                    label = { Text("Venda") },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = CoralContainer,
-                        selectedLabelColor = CoralRed
-                    ),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("screenshot_order_sell_$index")
-                )
+                if (isProvento) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = EmeraldContainer.copy(alpha = 0.6f),
+                        border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.5f))
+                    ) {
+                        Text(
+                            text = "PROVENTO",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = EmeraldPrimary,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)
+                        )
+                    }
+                } else {
+                    FilterChip(
+                        selected = isBuy,
+                        onClick = { onUpdate(row.copy(operationType = OperationType.COMPRA)) },
+                        label = { Text("Compra") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = EmeraldContainer,
+                            selectedLabelColor = EmeraldPrimary
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("screenshot_order_buy_$index")
+                    )
+                    FilterChip(
+                        selected = !isBuy,
+                        onClick = { onUpdate(row.copy(operationType = OperationType.VENDA)) },
+                        label = { Text("Venda") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = CoralContainer,
+                            selectedLabelColor = CoralRed
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("screenshot_order_sell_$index")
+                    )
+                }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = row.quantityText,
-                    onValueChange = { onUpdate(row.copy(quantityText = it)) },
-                    label = { Text(if (row.isFuturesContract) "Contratos" else "Qtd Exec.") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("screenshot_order_qty_$index")
-                )
-                OutlinedTextField(
-                    value = row.unitPriceText,
-                    onValueChange = { onUpdate(row.copy(unitPriceText = it)) },
-                    label = { Text(if (row.isFuturesContract) "Pontos / Ajuste" else "Preço Médio (R$)") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("screenshot_order_price_$index")
-                )
+            if (isProvento) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = row.quantityText,
+                        onValueChange = { onUpdate(row.copy(quantityText = it)) },
+                        label = { Text("Qtd (opc.)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("screenshot_order_qty_$index")
+                    )
+                    OutlinedTextField(
+                        value = row.totalValueText,
+                        onValueChange = { onUpdate(row.copy(totalValueText = it)) },
+                        label = { Text("Valor Recebido (R$)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("screenshot_order_provento_total_$index")
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = row.quantityText,
+                        onValueChange = { onUpdate(row.copy(quantityText = it)) },
+                        label = { Text(if (row.isFuturesContract) "Contratos" else "Qtd Exec.") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("screenshot_order_qty_$index")
+                    )
+                    OutlinedTextField(
+                        value = row.unitPriceText,
+                        onValueChange = { onUpdate(row.copy(unitPriceText = it)) },
+                        label = { Text(if (row.isFuturesContract) "Pontos / Ajuste" else "Preço Médio (R$)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("screenshot_order_price_$index")
+                    )
+                }
             }
 
             Row(
@@ -1010,7 +1204,11 @@ private fun RecognizedOrderEditableCard(
                         horizontalAlignment = Alignment.End,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Total da Ordem", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                        Text(
+                            text = if (isProvento) "Total Recebido" else "Total da Ordem",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
                         Text(
                             text = formatBrl(row.computedTotal()),
                             style = MonoValueStyle,

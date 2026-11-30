@@ -733,6 +733,9 @@ fun PortfolioScreen(
             },
             onRetryLastFile = lastErrorUri?.let { uriStr ->
                 { onRecognizeOrderScreenshot(android.net.Uri.parse(uriStr)) }
+            },
+            onUpdateCashBalance = { cash ->
+                onUpdateCash(selectedType, cash)
             }
         )
     }

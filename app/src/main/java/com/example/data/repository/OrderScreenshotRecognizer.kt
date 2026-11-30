@@ -9,9 +9,13 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.util.Log
+import com.example.ai.GeminiResilience
+import com.example.data.importexport.LocalPdfTextExtractor
+import com.example.domain.model.LocalBrokeragePdfParser
 import com.example.domain.model.OrderScreenshotJsonParser
 import com.example.domain.model.OrderScreenshotRecognitionResult
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Schema
@@ -21,6 +25,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.ConcurrentHashMap
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
@@ -221,8 +226,8 @@ class OrderScreenshotRecognizer(
     private val responseSchema = Schema.obj(
         properties = mapOf(
             "documentKind" to Schema.enumeration(
-                values = listOf("PRINT", "NOTA_B3", "NOTA_BMF"),
-                description = "Tipo do documento: 'NOTA_B3' para Nota de Corretagem B3 RV (Ações/FIIs/FIAGROs/ETFs), 'NOTA_BMF' para Nota de Corretagem BM&F (Futuros WIN/WDO/IND/DOL), ou 'PRINT' para captura de tela de corretora/Profit."
+                values = listOf("PRINT", "NOTA_B3", "NOTA_BMF", "EXTRATO_PROVENTOS"),
+                description = "Tipo do documento: 'NOTA_B3' para Nota de Corretagem B3 RV (Ações/FIIs/FIAGROs/ETFs), 'NOTA_BMF' para Nota de Corretagem BM&F (Futuros WIN/WDO/IND/DOL), 'EXTRATO_PROVENTOS' para Extrato de Conta Corrente com dividendos/rendimentos/JCP, ou 'PRINT' para captura de tela de corretora/Profit."
             ),
             "brokerHeader" to Schema.string(
                 description = "Nome da corretora ou conta exibida no cabeçalho (ex.: 'GENIAL CCTVM S/A', 'GENIAL - SWINGTRADE', 'XP', 'BTG'). Vazio se não visível."
@@ -237,6 +242,10 @@ class OrderScreenshotRecognizer(
                 description = "Soma líquida financeira em reais (R$) dos campos 'Líquido para ...' ou 'Total líquido da nota' (positivo para crédito C, negativo para débito D).",
                 nullable = true
             ),
+            "endingCashBalanceBrl" to Schema.double(
+                description = "Saldo final em conta corrente da corretora em reais (R$) quando o documento for um Extrato de Conta Corrente.",
+                nullable = true
+            ),
             "warnings" to Schema.array(
                 items = Schema.string(),
                 description = "Alertas em português sobre ordens parcialmente cortadas, páginas ilegíveis, especificações ambíguas ou observações relevantes."
@@ -245,18 +254,18 @@ class OrderScreenshotRecognizer(
                 items = Schema.obj(
                     properties = mapOf(
                         "ticker" to Schema.string(
-                            description = "Código oficial do ativo na B3 em maiúsculas (ex.: ALOS3, DEVA11, HCTR11, IRIM11, VULC3, ISAE4, EGAF11, TRXF11, WINZ26, WDOF27)."
+                            description = "Código oficial do ativo na B3 em maiúsculas (ex.: ALOS3, DEVA11, HCTR11, IRIM11, VULC3, ISAE4, EGAF11, TRXF11, RBHY11, PFRM3, WINZ26, WDOF27)."
                         ),
                         "specificationTitle" to Schema.string(
-                            description = "Especificação exata do título ou mercadoria como impressa na nota (ex.: 'ALLOS ON ED NM', 'FII DEVANT CI ER', 'WIN Z26 16/12/2026'). Vazio se for print com ticker direto."
+                            description = "Especificação exata do título, ISIN ou mercadoria como impressa no documento (ex.: 'ALLOS ON ED NM', 'FII DEVANT CI ER', 'BREXESCTF006', 'WIN Z26 16/12/2026')."
                         ),
                         "side" to Schema.enumeration(
-                            values = listOf("COMPRA", "VENDA"),
-                            description = "Lado da operação: 'COMPRA' (C) ou 'VENDA' (V). Em prints Profit/Genial, '5C'/'10C' = COMPRA e '5V'/'10V' = VENDA."
+                            values = listOf("COMPRA", "VENDA", "PROVENTO"),
+                            description = "Lado da operação: 'COMPRA' (C), 'VENDA' (V) ou 'PROVENTO' (dividendos/rendimentos/JCP em extratos)."
                         ),
                         "marketSegment" to Schema.enumeration(
-                            values = listOf("VISTA", "FRACIONARIO", "BMF_FUTUROS", "OPCOES"),
-                            description = "Segmento de mercado: 'VISTA', 'FRACIONARIO', 'BMF_FUTUROS' (para contratos futuros WIN/WDO/IND/DOL) ou 'OPCOES'."
+                            values = listOf("VISTA", "FRACIONARIO", "BMF_FUTUROS", "OPCOES", "PROVENTOS"),
+                            description = "Segmento de mercado: 'VISTA', 'FRACIONARIO', 'BMF_FUTUROS', 'OPCOES' ou 'PROVENTOS'."
                         ),
                         "isDayTrade" to Schema.boolean(
                             description = "true se a operação estiver marcada como Day Trade (coluna Obs. 'D' na B3 ou Tipo do negócio 'DAY TRADE' na BM&F)."
@@ -265,28 +274,28 @@ class OrderScreenshotRecognizer(
                             description = "Número da nota de corretagem ('Nr.Nota' / 'Nr. nota', ex.: '2333', '534005'). Vazio se não aplicável."
                         ),
                         "quantity" to Schema.double(
-                            description = "Quantidade total executada consolidada (ex.: 5.0, 10.0, 2.0 contratos). Use 0 se não visível."
+                            description = "Quantidade total executada consolidada (ex.: 5.0, 10.0, 2.0 contratos) ou quantidade de cotas/ações no provento. Use 0 se não visível."
                         ),
                         "unitPrice" to Schema.double(
-                            description = "Preço unitário médio ponderado em reais (B3 RV) ou pontos de ajuste (BM&F Futuros, ex.: 167625.0). Use 0 se não visível."
+                            description = "Preço unitário médio ponderado em reais (B3 RV), pontos de ajuste (BM&F Futuros) ou valor unitário do provento. Use 0 se não visível."
                         ),
                         "totalValue" to Schema.double(
-                            description = "Valor financeiro total em reais (R$). Em BM&F Futuros, use EXATAMENTE a coluna 'Vlr. de Operação / Ajuste' em reais (ex.: 29.60, 49.60) — NUNCA multiplique quantidade por pontos."
+                            description = "Valor financeiro total em reais (R$). Em BM&F Futuros, use EXATAMENTE 'Vlr. de Operação / Ajuste' em reais. Em Proventos, informe o valor líquido recebido em R$."
                         ),
                         "feesBrl" to Schema.double(
-                            description = "Taxas operacionais atribuídas à operação ou nota em reais (R$), se visível; caso contrário 0."
+                            description = "Taxas operacionais ou IRRF atribuídos à operação/provento em reais (R$), se visível; caso contrário 0."
                         ),
                         "dateBr" to Schema.string(
-                            description = "Data do pregão ou fechamento no formato dd/MM/yyyy (ex.: '03/11/2026', '23/11/2026')."
+                            description = "Data do pregão, fechamento ou pagamento no formato dd/MM/yyyy (ex.: '03/11/2026', '27/11/2026')."
                         ),
                         "timeLabel" to Schema.string(
-                            description = "Horário da execução/atualização (ex.: '14:13:21'). Vazio se não constar na nota."
+                            description = "Horário da execução/atualização (ex.: '14:13:21'). Vazio se não constar."
                         ),
                         "status" to Schema.string(
-                            description = "Status da ordem (em notas de corretagem use 'Executada'; em prints use o status exibido)."
+                            description = "Status da ordem (em notas use 'Executada'; em proventos use 'Recebido'; em prints use o status exibido)."
                         ),
                         "orderType" to Schema.string(
-                            description = "Tipo ou modalidade da operação (ex.: 'Normal', 'Day Trade', 'Limite', 'Mercado')."
+                            description = "Tipo ou modalidade (ex.: 'Normal', 'Day Trade', 'Limite', 'Dividendo', 'Rendimento', 'JCP')."
                         ),
                         "isIncomplete" to Schema.boolean(
                             description = "true apenas se os dados essenciais estiverem cortados ou ilegíveis."
@@ -297,49 +306,54 @@ class OrderScreenshotRecognizer(
                     ),
                     optionalProperties = listOf("specificationTitle", "noteNumber", "feesBrl", "timeLabel", "orderType", "notes")
                 ),
-                description = "Lista de operações extraídas em ordem cronológica/página."
+                description = "Lista de operações ou proventos extraídos em ordem cronológica/página."
             )
         ),
-        optionalProperties = listOf("notesCount", "totalFeesBrl", "totalNetSettlementBrl")
+        optionalProperties = listOf("notesCount", "totalFeesBrl", "totalNetSettlementBrl", "endingCashBalanceBrl")
     )
 
-    private val visionModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = GeminiTaskModel.GENERAL.modelId,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = this@OrderScreenshotRecognizer.responseSchema
-                temperature = 0.1f
-            },
-            systemInstruction = content {
-                text(
-                    "Você é um auditor e leitor especializado em prints de home broker e Notas de Corretagem brasileiras padrão SINACOR (B3 RV Listado e BM&F Derivativos Futuros — Genial, XP, Rico, Clear, BTG, Inter, NuInvest, Profit Mobile). " +
-                        "Extraia com máxima precisão numérica todas as operações executadas. " +
-                        "Converta números no padrão brasileiro para decimal JSON (ex.: '1.250,40' -> 1250.40; '167.625,0000' -> 167625.0; '29,60' -> 29.60). " +
-                        "NUNCA invente valores cortados ou ilegíveis."
-                )
-            }
-        )
-    }
+    private val visionModelsById = ConcurrentHashMap<String, GenerativeModel>()
+    private val pdfModelsById = ConcurrentHashMap<String, GenerativeModel>()
 
-    private val brokeragePdfModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = GeminiTaskModel.GENERAL.modelId,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = this@OrderScreenshotRecognizer.responseSchema
-                temperature = 0.05f
-                maxOutputTokens = 16384
-            },
-            systemInstruction = content {
-                text(
-                    "Você é um especialista contábil e financeiro em Notas de Corretagem brasileiras no padrão SINACOR (B3 RV Listado e BM&F Derivativos Futuros). " +
-                        "Você deve ler TODAS as páginas do PDF com precisão absoluta, identificar cada Nota ('Nr.Nota' e 'Data pregão'), traduzir 'Especificação do título' para o ticker oficial da B3 (ex.: 'ALLOS ON ED NM' -> 'ALOS3', 'FII DEVANT CI ER' -> 'DEVA11', 'FII HECTARE CI' -> 'HCTR11', 'FII IRIM CI' -> 'IRIM11', 'FII SMRE CI ER' -> 'SMRE11', 'FII EXES CI' -> 'EXES11', 'FII BTG AGRO CI' / 'FIAGRO BTAG CI' -> 'BTAG11', 'VULCABRAS ON NM' -> 'VULC3', 'FII MAUA RE CI' -> 'MCRE11', 'WIZ CO ON NM' -> 'WIZC3', 'MINERVA ON NM' -> 'BEEF3', 'KLABIN S/A ON N2' -> 'KLBN3', 'DEXXOS PAR ON N1' -> 'DEXP3', 'FII BTHF CI' -> 'BTHF11', 'FII RIZA AKN CI' -> 'RZAK11', 'B3 ON NM' -> 'B3SA3', 'SCHULZ PN' -> 'SHUL4', 'MITRE REALTY ON NM' -> 'MTRE3', 'CURY S/A ON NM' -> 'CURY3', 'CAIXA SEGURI ON ED NM' -> 'CXSE3', 'TENDA ON NM' -> 'TEND3', 'CARTESIA FII CI' -> 'CACR11', 'FII REC REND CI' -> 'RECR11', 'FII EQI RECE CI' -> 'EQIR11', 'LAVVI ON NM' -> 'LAVV3', 'ISA ENERGIA PN EJ N1' -> 'ISAE4', 'CEA MODAS ON NM' -> 'CEAB3', 'COPEL ON NM' -> 'CPLE3', 'FIAGRO ECO CI' -> 'EGAF11', 'FII RB YIELD CI' -> 'RBRI11', 'WIN Z26' -> 'WINZ26'). " +
-                        "Para manter a saída compacta e 100% fiel em PDFs com múltiplas páginas, CONSOLIDE execuções parciais idênticas da mesma (Nr.Nota + Data pregão + ticker + C/V + isDayTrade) somando a quantidade, calculando o preço médio ponderado e somando o valor financeiro."
-                )
-            }
-        )
-    }
+    private fun getOrCreateVisionModel(modelId: String): GenerativeModel =
+        visionModelsById.getOrPut(modelId) {
+            Firebase.ai.generativeModel(
+                modelName = modelId,
+                generationConfig = generationConfig {
+                    responseMimeType = "application/json"
+                    responseSchema = this@OrderScreenshotRecognizer.responseSchema
+                    temperature = 0.1f
+                },
+                systemInstruction = content {
+                    text(
+                        "Você é um auditor e leitor especializado em prints de home broker, Notas de Corretagem brasileiras padrão SINACOR (B3 RV Listado e BM&F Derivativos Futuros) e Extratos de Corretora (Genial, XP, Rico, Clear, BTG, Inter, NuInvest, Profit Mobile). " +
+                            "Extraia com máxima precisão numérica todas as operações executadas ou proventos creditados. " +
+                            "Converta números no padrão brasileiro para decimal JSON (ex.: '1.250,40' -> 1250.40; '167.625,0000' -> 167625.0; '29,60' -> 29.60). " +
+                            "NUNCA invente valores cortados ou ilegíveis."
+                    )
+                }
+            )
+        }
+
+    private fun getOrCreatePdfModel(modelId: String): GenerativeModel =
+        pdfModelsById.getOrPut(modelId) {
+            Firebase.ai.generativeModel(
+                modelName = modelId,
+                generationConfig = generationConfig {
+                    responseMimeType = "application/json"
+                    responseSchema = this@OrderScreenshotRecognizer.responseSchema
+                    temperature = 0.05f
+                    maxOutputTokens = 16384
+                },
+                systemInstruction = content {
+                    text(
+                        "Você é um especialista contábil e financeiro em Notas de Corretagem brasileiras padrão SINACOR (B3 RV Listado e BM&F Derivativos Futuros) e Extratos de Conta Corrente de corretoras (Genial, XP, BTG, Clear, Rico, Inter). " +
+                            "Leia TODAS as páginas do PDF com precisão absoluta, traduza 'Especificação do título' ou códigos ISIN (ex.: 'FII RB YIELD CI' -> 'RBHY11', 'PROFARMA ON NM' -> 'PFRM3', 'BRALLDACNOR3' -> 'ALLD3', 'ALLOS ON ED NM' -> 'ALOS3', 'FII DEVANT CI ER' -> 'DEVA11', 'FIAGRO ECO CI' -> 'EGAF11') para o ticker oficial da B3. " +
+                            "Em notas SINACOR, CONSOLIDE execuções parciais idênticas da mesma (Nr.Nota + Data pregão + ticker + C/V + isDayTrade)."
+                    )
+                }
+            )
+        }
 
     fun isPdfUri(uri: Uri): Boolean {
         val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty()
@@ -411,6 +425,26 @@ class OrderScreenshotRecognizer(
         pdfBytes: ByteArray,
         fileName: String
     ): OrderScreenshotRecognitionResult {
+        // 1. Leitura local determinística (instantânea, offline e SEM consumir cota do Gemini)
+        //    para PDFs com camada de texto (Notas de Corretagem SINACOR e Extratos de Corretora).
+        val localResult = runCatching {
+            val pages = LocalPdfTextExtractor.extractPages(pdfBytes)
+            LocalBrokeragePdfParser.parsePages(pages, fileName)
+        }.onFailure { err ->
+            Log.w(TAG, "Parser local de PDF não conseguiu interpretar $fileName; prosseguindo para Gemini", err)
+        }.getOrNull()
+
+        if (localResult != null && (localResult.orders.isNotEmpty() || localResult.endingCashBalanceBrl != null)) {
+            Log.i(
+                TAG,
+                "PDF '$fileName' lido localmente (${localResult.documentKind}, ${localResult.orders.size} itens) sem consumir cota Gemini."
+            )
+            return localResult
+        }
+
+        // 2. Fallback multimodal via Firebase AI Logic (para PDFs escaneados/imagem ou layouts alternativos)
+        ensureFirebaseReadyForCloudAi()
+
         if (pdfBytes.size > MAX_INLINE_BYTES) {
             throw IllegalStateException(
                 "O PDF selecionado (${pdfBytes.size / (1024 * 1024)} MB) excede o limite de 18 MB suportado para leitura direta pela IA. Divida o arquivo por período e tente novamente."
@@ -422,38 +456,33 @@ class OrderScreenshotRecognizer(
                 inlineData(pdfBytes, "application/pdf")
                 text(
                     """
-                    Analise integralmente TODAS as páginas desta Nota de Corretagem em PDF ($fileName) e extraia todas as operações para lançamento na carteira.
+                    Analise integralmente TODAS as páginas deste documento financeiro em PDF ($fileName) e extraia todas as operações ou proventos para lançamento na carteira.
 
                     Regras obrigatórias de extração:
-                    1. Identifique se é 'NOTA_B3' (B3 RV Listado: Ações, FIIs, FIAGROs, ETFs, BDRs) ou 'NOTA_BMF' (BM&FBOVESPA Derivativos Futuros: WIN, WDO, IND, DOL).
-                    2. Preencha `brokerHeader` com o nome da corretora no topo (ex.: 'GENIAL CCTVM S/A') e `notesCount` com a quantidade total de notas/pregões distintos no PDF.
-                    3. Para cada página/nota, capture `noteNumber` ('Nr.Nota' / 'Nr. nota') e `dateBr` ('Data pregão' no formato dd/MM/yyyy).
-                    4. Para B3 RV (`NOTA_B3`):
-                       - Converta `Especificação do título` para o ticker oficial da B3 (ex.: 'ALLOS ON ED NM' -> 'ALOS3', 'FII DEVANT CI ER' -> 'DEVA11') e salve o texto original em `specificationTitle`.
-                       - Leia a coluna `C/V`: 'C' = 'COMPRA', 'V' = 'VENDA'.
-                       - Leia `Tipo mercado`: 'VISTA' ou 'FRACIONARIO' (se fracionário, remova o 'F' final do ticker, ex.: 'ALOS3').
-                       - Se a coluna `Obs. (*)` contiver 'D', defina `isDayTrade = true` e `orderType = 'Day Trade'`; caso contrário `isDayTrade = false` e `orderType = 'Normal'`.
-                       - CONSOLIDE execuções parciais do mesmo ativo/lado/dia/nota/isDayTrade somando `quantity`, calculando `unitPrice` médio ponderado e somando `totalValue` (informe em `notes` quantas parciais foram consolidadas).
-                       - Some todas as despesas/taxas dos blocos 'Resumo Financeiro' (Taxa de liquidação, Emolumentos, Taxa de Transferência, Clearing, ISS/PIS/COFINS, IRRF) em `totalFeesBrl` e a soma dos valores líquidos em `totalNetSettlementBrl`.
-                    5. Para BM&F Futuros (`NOTA_BMF`):
-                       - Defina `marketSegment = 'BMF_FUTUROS'`.
-                       - Converta `Mercadoria` (ex.: 'WIN Z26' -> 'WINZ26', 'WDO F27' -> 'WDOF27') em `ticker` e guarde mercadoria + vencimento em `specificationTitle`.
-                       - Se `Tipo do negócio` for 'DAY TRADE', defina `isDayTrade = true` e `orderType = 'Day Trade'`.
-                       - Em `unitPrice`, informe o `Preço / ajuste` em pontos (ex.: 167625.0).
-                       - Em `totalValue`, informe EXATAMENTE a soma do valor financeiro em REAIS (R$) da coluna `Vlr. de Operação / Ajuste` (ex.: 29.60, 49.60) — NUNCA multiplique quantidade pelos pontos do índice!
-                       - Consolide compras e vendas por `(noteNumber, dateBr, ticker, side, isDayTrade)` somando contratos (`quantity`), preço médio em pontos (`unitPrice`) e valor de ajuste em reais (`totalValue`).
-                       - Some `Total das despesas` + `IRRF Day Trade` de todas as páginas em `totalFeesBrl` e a soma de `Total líquido da nota` (positivo se 'C', negativo se 'D') em `totalNetSettlementBrl`.
-                    6. Em notas de corretagem, todas as linhas listadas são operações efetivamente executadas (`status = 'Executada'`, `isIncomplete = false`).
-                    7. Se o PDF não contiver operações financeiras, retorne `orders = []` e explique o motivo em `warnings`.
+                    1. Identifique `documentKind`: 'NOTA_B3' (Nota SINACOR Ações/FIIs/FIAGROs/ETFs), 'NOTA_BMF' (Nota SINACOR Futuros WIN/WDO/IND/DOL) ou 'EXTRATO_PROVENTOS' (Extrato de conta corrente com dividendos, rendimentos e JCP).
+                    2. Preencha `brokerHeader` com o nome da corretora no topo (ex.: 'GENIAL CCTVM S/A') e `notesCount` com a quantidade de notas/pregões ou páginas relevantes.
+                    3. Para B3 RV (`NOTA_B3`):
+                       - Converta `Especificação do título` para o ticker oficial da B3 (ex.: 'ALLOS ON ED NM' -> 'ALOS3', 'FII DEVANT CI ER' -> 'DEVA11', 'FII RB YIELD CI' -> 'RBHY11', 'PROFARMA ON NM' -> 'PFRM3') e salve o texto original em `specificationTitle`.
+                       - Leia `C/V` ('C' = 'COMPRA', 'V' = 'VENDA'), `Tipo mercado` ('VISTA'/'FRACIONARIO'), `Obs.` ('D' -> `isDayTrade = true`), `Nr.Nota` e `Data pregão` (`dd/MM/yyyy`).
+                       - CONSOLIDE execuções parciais do mesmo ativo/lado/dia/nota/isDayTrade somando `quantity`, calculando `unitPrice` médio ponderado e somando `totalValue`.
+                    4. Para BM&F Futuros (`NOTA_BMF`):
+                       - Defina `marketSegment = 'BMF_FUTUROS'`, converta `Mercadoria` (ex.: 'WIN Z26' -> 'WINZ26') e use em `totalValue` EXATAMENTE a soma em reais de `Vlr. de Operação / Ajuste`.
+                    5. Para Extrato de Conta Corrente (`EXTRATO_PROVENTOS`):
+                       - Extraia `endingCashBalanceBrl` ('Saldo final do período').
+                       - Extraia cada crédito de Rendimento, Dividendo, JCP, Reembolso JCP-BTC ou Aluguel BTC como `side = 'PROVENTO'`, `marketSegment = 'PROVENTOS'`, `status = 'Recebido'`, decodificando o ISIN B3 para ticker oficial (ex.: 'BRALLDACNOR3' -> 'ALLD3', 'BREXESCTF006' -> 'EXES11'), com `dateBr` (dd/MM/yyyy), `quantity`, `totalValue` (valor líquido creditado em R$) e `orderType` ('Rendimento'/'Dividendo'/'JCP').
+                       - NÃO inclua liquidações 'Operações Bolsa D+2', estornos ou ajustes BM&F como proventos.
+                    6. Se o PDF não contiver operações nem proventos, retorne `orders = []` e explique o motivo em `warnings`.
                     """.trimIndent()
                 )
             }
 
             val response = withTimeout(PDF_TIMEOUT_MS) {
-                brokeragePdfModel.generateContent(prompt)
+                GeminiResilience.executeWithFallback(GeminiTaskModel.GENERAL.modelId) { modelId ->
+                    getOrCreatePdfModel(modelId).generateContent(prompt)
+                }
             }
             val rawJson = response.text?.trim()
-                ?: throw IllegalStateException("O modelo Gemini não retornou dados estruturados para esta nota de corretagem PDF.")
+                ?: throw IllegalStateException("O modelo Gemini não retornou dados estruturados para este documento PDF.")
 
             OrderScreenshotJsonParser.parse(rawJson, defaultDocumentKind = "NOTA_B3")
         } catch (e: CancellationException) {
@@ -461,6 +490,17 @@ class OrderScreenshotRecognizer(
         } catch (e: Exception) {
             Log.e(TAG, "Falha ao interpretar nota de corretagem PDF ($fileName)", e)
             throw e
+        }
+    }
+
+    private fun ensureFirebaseReadyForCloudAi() {
+        val ready = runCatching {
+            FirebaseApp.getApps(context).isNotEmpty() || FirebaseApp.initializeApp(context) != null
+        }.getOrDefault(false)
+        if (!ready) {
+            throw IllegalStateException(
+                "A leitura de prints e PDFs escaneados por IA requer Firebase AI Logic ativo neste aplicativo."
+            )
         }
     }
 
@@ -497,6 +537,8 @@ class OrderScreenshotRecognizer(
             9. Se a imagem não contiver nenhuma ordem financeira, retorne `orders = []` e explique em `warnings`.
         """.trimIndent()
 
+        ensureFirebaseReadyForCloudAi()
+
         return try {
             val prompt = content {
                 if (bitmap != null) {
@@ -508,7 +550,9 @@ class OrderScreenshotRecognizer(
             }
 
             val response = withTimeout(IMAGE_TIMEOUT_MS) {
-                visionModel.generateContent(prompt)
+                GeminiResilience.executeWithFallback(GeminiTaskModel.GENERAL.modelId) { modelId ->
+                    getOrCreateVisionModel(modelId).generateContent(prompt)
+                }
             }
             val rawJson = response.text?.trim()
                 ?: throw IllegalStateException("O modelo Gemini não retornou dados estruturados para este print.")

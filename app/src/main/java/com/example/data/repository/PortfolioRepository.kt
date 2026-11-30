@@ -617,7 +617,11 @@ class PortfolioRepository(
             val isBrokerageNote = order.noteNumber.isNotBlank() ||
                 order.specificationTitle.isNotBlank() ||
                 order.isFuturesContract
-            val originLabel = if (isBrokerageNote) "Nota Corretagem IA" else "Print IA"
+            val originLabel = when {
+                order.isProvento -> "Extrato PDF"
+                isBrokerageNote -> "Nota Corretagem"
+                else -> "Print IA"
+            }
             val detailNotes = buildList {
                 if (order.brokerLabel.isNotBlank()) add(order.brokerLabel)
                 add(originLabel)
@@ -649,6 +653,37 @@ class PortfolioRepository(
         }
         portfolioDao.insertOperations(opEntities)
 
+        var proventosLoggedCount = 0
+        for ((index, order) in newOrders.withIndex()) {
+            if (!order.isProvento) continue
+            proventosLoggedCount++
+            if (portfolioType == PortfolioType.REAL) {
+                val op = opEntities[index]
+                val inferredClass = LiveQuoteParsers.inferAssetClassFromTicker(op.ticker)
+                val eventType = com.example.domain.model.DividendEventType.infer(
+                    assetClass = inferredClass,
+                    notes = "${order.orderTypeLabel} ${order.notes}"
+                )
+                val total = order.computedTotalValue
+                val unitAmount = if (order.quantity > 0.0) total / order.quantity else total
+                dividendHelper.saveDividendEvent(
+                    id = null,
+                    ticker = op.ticker,
+                    eventType = eventType,
+                    status = com.example.domain.model.DividendStatus.RECEIVED,
+                    exDate = op.dateIso,
+                    paymentDate = op.dateIso,
+                    unitAmount = unitAmount,
+                    quantityReference = order.quantity,
+                    totalAmount = total,
+                    source = order.brokerLabel.ifBlank { "Extrato PDF" },
+                    notes = op.notes,
+                    isRecurring = false,
+                    reason = "Importação automática de extrato PDF"
+                )
+            }
+        }
+
         var updatedPositionsCount = 0
         var futuresLoggedOnlyCount = 0
         if (applyToPositions) {
@@ -657,6 +692,7 @@ class PortfolioRepository(
                 .toMutableMap()
 
             for (order in newOrders) {
+                if (order.isProvento) continue
                 if (order.isFuturesContract) {
                     // Contratos futuros BM&F (ex.: WINZ26, WDO) são cotados em pontos e liquidados por ajuste diário,
                     // portanto ficam registrados no histórico de operações sem distorcer a custódia à vista.
@@ -666,7 +702,7 @@ class PortfolioRepository(
                 val cleanTicker = order.ticker.trim().uppercase()
                 val existing = currentMap[cleanTicker]
                 val isBrokerageNote = order.noteNumber.isNotBlank() || order.specificationTitle.isNotBlank()
-                val originTag = if (isBrokerageNote) "Nota IA" else "Print IA"
+                val originTag = if (isBrokerageNote) "Nota PDF" else "Print IA"
                 val sourceTag = if (order.brokerLabel.isNotBlank()) {
                     "$originTag (${order.brokerLabel})"
                 } else {
@@ -773,10 +809,16 @@ class PortfolioRepository(
             opEntities.forEach { mirrorRealOperationToTransacao(it) }
         }
 
-        val posSuffix = if (updatedPositionsCount > 0) " e $updatedPositionsCount posição(ões) atualizada(s)" else ""
-        val bmfSuffix = if (futuresLoggedOnlyCount > 0) " • $futuresLoggedOnlyCount operação(ões) BM&F registrada(s) no histórico" else ""
+        val tradeCount = newOrders.size - proventosLoggedCount
         val dupSuffix = if (duplicates > 0) " ($duplicates duplicada(s) ignorada(s))" else ""
-        val msg = "${newOrders.size} ordem(ns) lançada(s) na ${portfolioType.label}$posSuffix$bmfSuffix$dupSuffix."
+        val msg = if (proventosLoggedCount == newOrders.size) {
+            "$proventosLoggedCount provento(s) lançado(s) no Histórico (RECEBIDO)$dupSuffix."
+        } else {
+            val posSuffix = if (updatedPositionsCount > 0) " e $updatedPositionsCount posição(ões) atualizada(s)" else ""
+            val bmfSuffix = if (futuresLoggedOnlyCount > 0) " • $futuresLoggedOnlyCount operação(ões) BM&F registrada(s) no histórico" else ""
+            val provSuffix = if (proventosLoggedCount > 0) " • $proventosLoggedCount provento(s) lançado(s)" else ""
+            "$tradeCount ordem(ns) lançada(s) na ${portfolioType.label}$posSuffix$bmfSuffix$provSuffix$dupSuffix."
+        }
 
         return com.example.domain.model.OrderScreenshotLaunchSummary(
             launchedCount = newOrders.size,

@@ -36,8 +36,11 @@ data class RecognizedOrderDraft(
         get() = marketSegment.equals("BMF_FUTUROS", ignoreCase = true) ||
             B3BrokerageSpecMapper.isFuturesTicker(ticker)
 
+    val isProvento: Boolean
+        get() = operationType == OperationType.PROVENTO
+
     val computedTotalValue: Double
-        get() = if (isFuturesContract) {
+        get() = if (isFuturesContract || isProvento) {
             totalValue.coerceAtLeast(0.0)
         } else if (quantity > 0.0 && unitPrice > 0.0) {
             quantity * unitPrice
@@ -46,10 +49,10 @@ data class RecognizedOrderDraft(
         }
 
     val isReadyToLaunch: Boolean
-        get() = if (isFuturesContract) {
-            ticker.trim().length >= 4 && quantity > 0.0 && (unitPrice > 0.0 || totalValue > 0.0)
-        } else {
-            ticker.trim().length >= 4 && quantity > 0.0 && unitPrice > 0.0
+        get() = when {
+            isProvento -> ticker.trim().length >= 4 && totalValue > 0.0
+            isFuturesContract -> ticker.trim().length >= 4 && quantity > 0.0 && (unitPrice > 0.0 || totalValue > 0.0)
+            else -> ticker.trim().length >= 4 && quantity > 0.0 && unitPrice > 0.0
         }
 
     fun buildExternalRefId(): String {
@@ -57,6 +60,11 @@ data class RecognizedOrderDraft(
         val qtyStr = String.format(Locale.US, "%.4f", quantity)
         val priceStr = String.format(Locale.US, "%.4f", unitPrice)
         val datePart = dateIso.trim().ifBlank { "NODATE" }
+        if (isProvento) {
+            val totalStr = String.format(Locale.US, "%.2f", computedTotalValue)
+            val kindTag = orderTypeLabel.trim().uppercase().replace(Regex("[^A-Z0-9]"), "").ifBlank { "PROV" }
+            return "EXTRATO:$cleanTicker:$datePart:$totalStr:$kindTag"
+        }
         val cleanNote = noteNumber.trim()
         if (cleanNote.isNotBlank()) {
             val mode = if (isDayTrade) "DT" else "SW"
@@ -75,10 +83,16 @@ data class OrderScreenshotRecognitionResult(
     val documentKind: String = "PRINT",
     val totalFeesBrl: Double = 0.0,
     val totalNetSettlementBrl: Double? = null,
-    val notesCount: Int = 0
+    val notesCount: Int = 0,
+    val endingCashBalanceBrl: Double? = null,
+    val parsedLocally: Boolean = false
 ) {
     val isBrokerageNote: Boolean
-        get() = !documentKind.equals("PRINT", ignoreCase = true)
+        get() = documentKind.equals("NOTA_B3", ignoreCase = true) ||
+            documentKind.equals("NOTA_BMF", ignoreCase = true)
+
+    val isAccountStatement: Boolean
+        get() = documentKind.equals("EXTRATO_PROVENTOS", ignoreCase = true)
 }
 
 data class OrderScreenshotLaunchSummary(
@@ -121,13 +135,18 @@ object OrderScreenshotJsonParser {
         val brokerHeader = root.optString("brokerHeader", "").trim()
         val rawDocKind = root.optString("documentKind", "").trim().uppercase()
         val documentKind = when (rawDocKind) {
-            "NOTA_B3", "NOTA_BMF", "PRINT" -> rawDocKind
+            "NOTA_B3", "NOTA_BMF", "EXTRATO_PROVENTOS", "PRINT" -> rawDocKind
             else -> defaultDocumentKind
         }
         val totalFeesBrl = root.optDouble("totalFeesBrl", 0.0)
             .takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
         val totalNetSettlementBrl = if (root.has("totalNetSettlementBrl") && !root.isNull("totalNetSettlementBrl")) {
             root.optDouble("totalNetSettlementBrl").takeIf { it.isFinite() }
+        } else {
+            null
+        }
+        val endingCashBalanceBrl = if (root.has("endingCashBalanceBrl") && !root.isNull("endingCashBalanceBrl")) {
+            root.optDouble("endingCashBalanceBrl").takeIf { it.isFinite() && it >= 0.0 }
         } else {
             null
         }
@@ -155,15 +174,21 @@ object OrderScreenshotJsonParser {
 
                 val sideRaw = obj.optString("side", "COMPRA").trim().uppercase()
                 val opType = when {
+                    sideRaw == "PROVENTO" || sideRaw == "DIVIDENDO" || sideRaw == "RENDIMENTO" || sideRaw == "JCP" ->
+                        OperationType.PROVENTO
                     sideRaw.startsWith("V") || sideRaw == "SELL" -> OperationType.VENDA
                     else -> OperationType.COMPRA
                 }
 
                 val rawSegment = obj.optString("marketSegment", "").trim().uppercase()
-                val isFutures = rawSegment == "BMF_FUTUROS" ||
-                    documentKind == "NOTA_BMF" ||
-                    B3BrokerageSpecMapper.isFuturesTicker(cleanTicker)
+                val isProvento = opType == OperationType.PROVENTO
+                val isFutures = !isProvento && (
+                    rawSegment == "BMF_FUTUROS" ||
+                        documentKind == "NOTA_BMF" ||
+                        B3BrokerageSpecMapper.isFuturesTicker(cleanTicker)
+                    )
                 val marketSegment = when {
+                    isProvento -> "PROVENTOS"
                     isFutures -> "BMF_FUTUROS"
                     rawSegment == "FRACIONARIO" -> "FRACIONARIO"
                     rawSegment == "OPCOES" -> "OPCOES"
@@ -175,7 +200,14 @@ object OrderScreenshotJsonParser {
                 var totalVal = obj.optDouble("totalValue", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
                 val feesBrl = obj.optDouble("feesBrl", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
 
-                if (!isFutures) {
+                if (isProvento) {
+                    if (unitPrice <= 0.0 && qty > 0.0 && totalVal > 0.0) {
+                        unitPrice = totalVal / qty
+                    }
+                    if (totalVal <= 0.0 && qty > 0.0 && unitPrice > 0.0) {
+                        totalVal = qty * unitPrice
+                    }
+                } else if (!isFutures) {
                     if (unitPrice <= 0.0 && qty > 0.0 && totalVal > 0.0) {
                         unitPrice = totalVal / qty
                     }
@@ -199,10 +231,10 @@ object OrderScreenshotJsonParser {
                 val notes = obj.optString("notes", "").trim()
 
                 val isExecuted = isExecutedStatus(statusLabel)
-                val isIncomplete = if (isFutures) {
-                    modelMarkedIncomplete || cleanTicker.length < 4 || qty <= 0.0 || (unitPrice <= 0.0 && totalVal <= 0.0)
-                } else {
-                    modelMarkedIncomplete || cleanTicker.length < 4 || qty <= 0.0 || unitPrice <= 0.0
+                val isIncomplete = when {
+                    isProvento -> modelMarkedIncomplete || cleanTicker.length < 4 || totalVal <= 0.0
+                    isFutures -> modelMarkedIncomplete || cleanTicker.length < 4 || qty <= 0.0 || (unitPrice <= 0.0 && totalVal <= 0.0)
+                    else -> modelMarkedIncomplete || cleanTicker.length < 4 || qty <= 0.0 || unitPrice <= 0.0
                 }
                 val autoSelected = isExecuted && !isIncomplete
 
@@ -245,12 +277,13 @@ object OrderScreenshotJsonParser {
 
         val resolvedDocKind = when {
             documentKind != "PRINT" -> documentKind
+            rawOrders.isNotEmpty() && rawOrders.all { it.isProvento } -> "EXTRATO_PROVENTOS"
             rawOrders.any { it.isFuturesContract && it.noteNumber.isNotBlank() } -> "NOTA_BMF"
             rawOrders.any { it.noteNumber.isNotBlank() || it.specificationTitle.isNotBlank() } -> "NOTA_B3"
             else -> "PRINT"
         }
 
-        val orders = if (resolvedDocKind != "PRINT") {
+        val orders = if (resolvedDocKind == "NOTA_B3" || resolvedDocKind == "NOTA_BMF") {
             consolidatePartialFills(rawOrders)
         } else {
             rawOrders
@@ -271,7 +304,7 @@ object OrderScreenshotJsonParser {
 
         val derivedNotesCount = if (reportedNotesCount > 0) {
             reportedNotesCount
-        } else if (resolvedDocKind != "PRINT") {
+        } else if (resolvedDocKind == "NOTA_B3" || resolvedDocKind == "NOTA_BMF") {
             val distinctNotes = orders.map { it.noteNumber }.filter { it.isNotBlank() }.distinct().size
             if (distinctNotes > 0) distinctNotes else orders.map { it.dateIso }.filter { it.isNotBlank() }.distinct().size
         } else {
@@ -291,7 +324,8 @@ object OrderScreenshotJsonParser {
             documentKind = resolvedDocKind,
             totalFeesBrl = effectiveTotalFees,
             totalNetSettlementBrl = totalNetSettlementBrl,
-            notesCount = derivedNotesCount
+            notesCount = derivedNotesCount,
+            endingCashBalanceBrl = endingCashBalanceBrl
         )
     }
 
