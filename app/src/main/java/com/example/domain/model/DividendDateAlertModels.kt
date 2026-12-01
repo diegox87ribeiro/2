@@ -5,7 +5,8 @@ import java.util.Locale
 
 enum class DividendDateEventType(val label: String) {
     DATA_COM("Data-Com"),
-    DATA_EX("Data-Ex")
+    DATA_EX("Data-Ex"),
+    PAYMENT_DAY("Dia do Pagamento")
 }
 
 data class UpcomingDividendDateAlert(
@@ -17,18 +18,26 @@ data class UpcomingDividendDateAlert(
     val daysUntil: Int,
     val quantity: Double,
     val projectedDividendBrl: Double,
-    val dedupeKey: String
+    val dedupeKey: String,
+    val milestoneLabel: String = ""
 )
 
 object DividendDateAlertEvaluator {
+
+    /**
+     * Marcos padrão de lembrete: D-3, D-1, dia da Data-Com (D-0) e dia do pagamento (D-0).
+     */
+    val DEFAULT_MILESTONE_DAYS: Set<Int> = setOf(0, 1, 3)
 
     fun findUpcomingAlerts(
         realPositions: List<PortfolioItemView>,
         marketAssets: List<MarketAsset>,
         liveQuotesByTicker: Map<String, LiveMarketQuote> = emptyMap(),
+        persistedEvents: List<com.example.data.local.DividendEventEntity> = emptyList(),
         leadDays: Int = 3,
         notifyDataCom: Boolean = true,
         notifyDataEx: Boolean = true,
+        notifyPaymentDay: Boolean = true,
         referenceDateMillis: Long = System.currentTimeMillis()
     ): List<UpcomingDividendDateAlert> {
         val safeLead = leadDays.coerceIn(0, 31)
@@ -36,21 +45,32 @@ object DividendDateAlertEvaluator {
             realPositions = realPositions,
             marketAssets = marketAssets,
             liveQuotesByTicker = liveQuotesByTicker,
+            persistedEvents = persistedEvents,
             notifyDataCom = notifyDataCom,
             notifyDataEx = notifyDataEx,
+            notifyPaymentDay = notifyPaymentDay,
             referenceDateMillis = referenceDateMillis
-        ).filter { it.daysUntil in 0..safeLead }
+        ).filter { alert ->
+            when (alert.eventType) {
+                DividendDateEventType.PAYMENT_DAY -> alert.daysUntil == 0 || alert.daysUntil == 1
+                else -> alert.daysUntil in 0..safeLead
+            }
+        }
     }
 
     fun findNextEventsForPortfolio(
         realPositions: List<PortfolioItemView>,
         marketAssets: List<MarketAsset>,
         liveQuotesByTicker: Map<String, LiveMarketQuote> = emptyMap(),
+        persistedEvents: List<com.example.data.local.DividendEventEntity> = emptyList(),
         notifyDataCom: Boolean = true,
         notifyDataEx: Boolean = true,
+        notifyPaymentDay: Boolean = true,
         referenceDateMillis: Long = System.currentTimeMillis()
     ): List<UpcomingDividendDateAlert> {
-        if (realPositions.isEmpty() || (!notifyDataCom && !notifyDataEx)) return emptyList()
+        if ((realPositions.isEmpty() && persistedEvents.isEmpty()) || (!notifyDataCom && !notifyDataEx && !notifyPaymentDay)) {
+            return emptyList()
+        }
 
         val catalogByTicker = marketAssets.associateBy { it.ticker.trim().uppercase() }
         val liveByTicker = liveQuotesByTicker.entries.associate { it.key.trim().uppercase() to it.value }
@@ -60,6 +80,7 @@ object DividendDateAlertEvaluator {
 
         val todayStart = startOfDayCalendar(referenceDateMillis)
         val events = mutableListOf<UpcomingDividendDateAlert>()
+        val seenKeys = mutableSetOf<String>()
 
         for ((ticker, lots) in groupedPositions) {
             val firstLot = lots.first()
@@ -79,19 +100,24 @@ object DividendDateAlertEvaluator {
                 val nextComCal = nextMonthlyOccurrence(todayStart, dataComDay)
                 val days = daysBetween(todayStart, nextComCal)
                 val dateStr = formatCalDate(nextComCal)
-                events.add(
-                    UpcomingDividendDateAlert(
-                        ticker = ticker,
-                        assetName = displayName,
-                        eventType = DividendDateEventType.DATA_COM,
-                        eventDayOfMonth = nextComCal.get(Calendar.DAY_OF_MONTH),
-                        eventDateFormatted = dateStr,
-                        daysUntil = days,
-                        quantity = qty,
-                        projectedDividendBrl = projectedBrl,
-                        dedupeKey = "$ticker:DATA_COM:$dateStr"
+                val milestone = milestoneTag(days)
+                val key = "$ticker:DATA_COM:$dateStr:$milestone"
+                if (seenKeys.add(key)) {
+                    events.add(
+                        UpcomingDividendDateAlert(
+                            ticker = ticker,
+                            assetName = displayName,
+                            eventType = DividendDateEventType.DATA_COM,
+                            eventDayOfMonth = nextComCal.get(Calendar.DAY_OF_MONTH),
+                            eventDateFormatted = dateStr,
+                            daysUntil = days,
+                            quantity = qty,
+                            projectedDividendBrl = projectedBrl,
+                            dedupeKey = "$ticker:DATA_COM:$dateStr",
+                            milestoneLabel = milestone
+                        )
                     )
-                )
+                }
             }
 
             if (notifyDataEx) {
@@ -108,21 +134,65 @@ object DividendDateAlertEvaluator {
                 if (nextExCal != null) {
                     val days = daysBetween(todayStart, nextExCal)
                     val dateStr = formatCalDate(nextExCal)
-                    events.add(
-                        UpcomingDividendDateAlert(
-                            ticker = ticker,
-                            assetName = displayName,
-                            eventType = DividendDateEventType.DATA_EX,
-                            eventDayOfMonth = nextExCal.get(Calendar.DAY_OF_MONTH),
-                            eventDateFormatted = dateStr,
-                            daysUntil = days,
-                            quantity = qty,
-                            projectedDividendBrl = projectedBrl,
-                            dedupeKey = "$ticker:DATA_EX:$dateStr"
+                    val milestone = milestoneTag(days)
+                    val key = "$ticker:DATA_EX:$dateStr:$milestone"
+                    if (seenKeys.add(key)) {
+                        events.add(
+                            UpcomingDividendDateAlert(
+                                ticker = ticker,
+                                assetName = displayName,
+                                eventType = DividendDateEventType.DATA_EX,
+                                eventDayOfMonth = nextExCal.get(Calendar.DAY_OF_MONTH),
+                                eventDateFormatted = dateStr,
+                                daysUntil = days,
+                                quantity = qty,
+                                projectedDividendBrl = projectedBrl,
+                                dedupeKey = "$ticker:DATA_EX:$dateStr",
+                                milestoneLabel = milestone
+                            )
                         )
-                    )
+                    }
                 }
             }
+        }
+
+        // Eventos persistidos (CONFIRMADOS ou PROJETADOS) geram alertas de Dia do Pagamento e Data-Com exata
+        if (notifyPaymentDay && persistedEvents.isNotEmpty()) {
+            persistedEvents
+                .filter { !it.isDeleted }
+                .filter {
+                    val st = DividendStatus.fromCode(it.status)
+                    st == DividendStatus.CONFIRMED || st == DividendStatus.PROJECTED
+                }
+                .forEach { ev ->
+                    val ticker = ev.assetTicker.trim().uppercase()
+                    val payCal = B3CalendarUtils.parseFlexibleDateToCalendar(ev.paymentDateIso.ifBlank { ev.paymentDate })
+                        ?: return@forEach
+                    if (payCal.before(todayStart)) return@forEach
+                    val days = daysBetween(todayStart, payCal)
+                    if (days > 30) return@forEach
+                    val dateStr = formatCalDate(payCal)
+                    val dedup = "$ticker:PAYMENT_DAY:$dateStr"
+                    if (seenKeys.add(dedup)) {
+                        val displayName = groupedPositions[ticker]?.firstOrNull()?.name
+                            ?: catalogByTicker[ticker]?.name
+                            ?: ticker
+                        events.add(
+                            UpcomingDividendDateAlert(
+                                ticker = ticker,
+                                assetName = displayName,
+                                eventType = DividendDateEventType.PAYMENT_DAY,
+                                eventDayOfMonth = payCal.get(Calendar.DAY_OF_MONTH),
+                                eventDateFormatted = dateStr,
+                                daysUntil = days,
+                                quantity = ev.quantityReference,
+                                projectedDividendBrl = ev.totalAmount,
+                                dedupeKey = dedup,
+                                milestoneLabel = if (days == 0) "Hoje (Pagamento)" else "D-$days"
+                            )
+                        )
+                    }
+                }
         }
 
         return events.sortedWith(
@@ -130,6 +200,13 @@ object DividendDateAlertEvaluator {
                 .thenBy { it.eventType.ordinal }
                 .thenBy { it.ticker }
         )
+    }
+
+    private fun milestoneTag(daysUntil: Int): String = when (daysUntil) {
+        0 -> "D-0"
+        1 -> "D-1"
+        3 -> "D-3"
+        else -> "D-$daysUntil"
     }
 
     internal fun nextMonthlyOccurrence(todayStart: Calendar, targetDay: Int): Calendar {

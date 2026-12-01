@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -21,8 +25,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddCircleOutline
 import androidx.compose.material.icons.filled.Payments
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -31,6 +37,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -44,6 +51,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.repository.UpcomingDividendDraft
 import com.example.domain.model.AssetClass
 import com.example.domain.model.DataComGroup
 import com.example.domain.model.DividendDateAlertEvaluator
@@ -51,7 +59,9 @@ import com.example.domain.model.DividendDisplayEvent
 import com.example.domain.model.DividendEventType
 import com.example.domain.model.DividendFilterState
 import com.example.domain.model.DividendHistoryEngine
+import com.example.domain.model.DividendHistorySnapshot
 import com.example.domain.model.DividendMonitorCalculator
+import com.example.domain.model.DividendProjectionRadar
 import com.example.domain.model.DividendStatus
 import com.example.ui.components.DataDisclaimerBanner
 import com.example.ui.components.FilterChipBar
@@ -70,11 +80,15 @@ import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.MonoValueStyle
 import com.example.ui.theme.SubtleBorder
 import com.example.ui.theme.TextSecondary
+import com.example.ui.viewmodel.DividendExplanationUiState
 import com.example.ui.viewmodel.InvestDashboardState
+import com.example.ui.viewmodel.UpcomingDividendRecognitionUiState
 import java.util.Calendar
 
 private enum class DividendScreenTab {
     HISTORY,
+    AGENDA,
+    RADAR,
     MONTHLY_CONTROL,
     BY_ASSET_12M,
     DATACOM_GROUPS
@@ -95,7 +109,7 @@ fun DividendCalendarScreen(
     onOpenDataComGroup: (DataComGroup) -> Unit = {},
     onRecordDividend: (ticker: String, quantity: Double, unitPrice: Double, dateIso: String, notes: String) -> Unit = { _, _, _, _, _ -> },
     onDeleteDividendOperation: (Long) -> Unit = {},
-    onUpdateDividendDateAlerts: (enabled: Boolean, leadDays: Int, notifyDataCom: Boolean, notifyDataEx: Boolean) -> Unit = { _, _, _, _ -> },
+    onUpdateDividendDateAlerts: (enabled: Boolean, leadDays: Int, notifyDataCom: Boolean, notifyDataEx: Boolean, notifyPaymentDay: Boolean) -> Unit = { _, _, _, _, _ -> },
     onCheckDividendDateAlertsNow: () -> Unit = {},
     onSendTestDividendDateAlert: () -> Unit = {},
     onSaveDividendEvent: (
@@ -118,7 +132,16 @@ fun DividendCalendarScreen(
     onRenameDividendTicker: (String, String) -> Unit = { _, _ -> },
     onRefreshDividendsNow: () -> Unit = {},
     onRestoreAuditEntry: (Long) -> Unit = {},
-    onNotify: (String) -> Unit = {}
+    onNotify: (String) -> Unit = {},
+    upcomingDividendRecognitionState: UpcomingDividendRecognitionUiState = UpcomingDividendRecognitionUiState.Idle,
+    dividendExplanationState: DividendExplanationUiState = DividendExplanationUiState.Idle,
+    onUpdateJcpIrrfRate: (Double) -> Unit = {},
+    onGenerateRadarProjections: () -> Unit = {},
+    onScanUpcomingDividendsPrint: (Uri) -> Unit = {},
+    onCommitUpcomingDividends: (List<UpcomingDividendDraft>) -> Unit = {},
+    onDismissUpcomingDividends: () -> Unit = {},
+    onExplainDividends: (DividendHistorySnapshot) -> Unit = {},
+    onDismissDividendExplanation: () -> Unit = {}
 ) {
     val nowCal = remember { Calendar.getInstance() }
     var activeTab by remember { mutableStateOf(DividendScreenTab.HISTORY) }
@@ -129,19 +152,42 @@ fun DividendCalendarScreen(
     var selectedGroup by remember { mutableStateOf<DataComGroup?>(null) }
     var recordDraft by remember { mutableStateOf<DividendRecordDraft?>(null) }
 
-    // Estado do módulo Histórico de Proventos
+    // Estado do Monitor / Agenda / Radar
     var historyFilter by remember { mutableStateOf(DividendFilterState()) }
+    var showNetValues by remember { mutableStateOf(false) }
+    var agendaViewMode by remember { mutableStateOf(AgendaViewMode.CALENDAR) }
+    var agendaHorizon by remember { mutableStateOf(AgendaHorizonFilter.NEXT_30D) }
+    var agendaYear by remember { mutableIntStateOf(nowCal.get(Calendar.YEAR)) }
+    var agendaMonthZeroBased by remember { mutableIntStateOf(nowCal.get(Calendar.MONTH)) }
+    var agendaSelectedDay by remember { mutableStateOf<Int?>(null) }
+
     var eventFormDraft by remember { mutableStateOf<DividendEventFormDraft?>(null) }
     var pendingDeleteEvent by remember { mutableStateOf<DividendDisplayEvent?>(null) }
     var inspectingEvent by remember { mutableStateOf<DividendDisplayEvent?>(null) }
     var renameTickerTarget by remember { mutableStateOf<String?>(null) }
     var showAuditDialog by remember { mutableStateOf(false) }
 
+    // Photo Picker sem permissões amplas (Google Play Policy) para prints de "Próximos lançamentos"
+    val upcomingPrintPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onScanUpcomingDividendsPrint(uri)
+        }
+    }
+    val launchUpcomingPrintPicker: () -> Unit = {
+        upcomingPrintPicker.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+        )
+    }
+
     val historySnapshot = remember(
         state.dividendEvents,
         state.realPositions,
         state.marketAssets,
         state.liveQuotesByTicker,
+        state.operations,
+        state.preferences.jcpIrrfRatePercent,
         historyFilter
     ) {
         DividendHistoryEngine.buildSnapshot(
@@ -149,7 +195,42 @@ fun DividendCalendarScreen(
             realPositions = state.realPositions,
             marketAssets = state.marketAssets,
             liveQuotesByTicker = state.liveQuotesByTicker,
-            filter = historyFilter
+            filter = historyFilter,
+            operations = state.operations,
+            jcpIrrfRatePercent = state.preferences.jcpIrrfRatePercent
+        )
+    }
+
+    val agendaAllEventsSnapshot = remember(
+        state.dividendEvents,
+        state.realPositions,
+        state.marketAssets,
+        state.liveQuotesByTicker,
+        state.operations,
+        state.preferences.jcpIrrfRatePercent
+    ) {
+        DividendHistoryEngine.buildSnapshot(
+            persistedEvents = state.dividendEvents,
+            realPositions = state.realPositions,
+            marketAssets = state.marketAssets,
+            liveQuotesByTicker = state.liveQuotesByTicker,
+            filter = DividendFilterState(period = com.example.domain.model.DividendPeriodFilter.ALL),
+            operations = state.operations,
+            jcpIrrfRatePercent = state.preferences.jcpIrrfRatePercent
+        )
+    }
+
+    val radarProfiles = remember(
+        state.dividendEvents,
+        state.realPositions,
+        state.operations,
+        state.preferences.jcpIrrfRatePercent
+    ) {
+        DividendProjectionRadar.analyzeAndGenerateProjections(
+            events = state.dividendEvents,
+            realPositions = state.realPositions,
+            operations = state.operations,
+            jcpIrrfRatePercent = state.preferences.jcpIrrfRatePercent
         )
     }
 
@@ -166,15 +247,19 @@ fun DividendCalendarScreen(
         state.realPositions,
         state.marketAssets,
         state.liveQuotesByTicker,
+        state.dividendEvents,
         state.preferences.dividendAlertDataCom,
-        state.preferences.dividendAlertDataEx
+        state.preferences.dividendAlertDataEx,
+        state.preferences.dividendAlertPaymentDay
     ) {
         DividendDateAlertEvaluator.findNextEventsForPortfolio(
             realPositions = state.realPositions,
             marketAssets = state.marketAssets,
             liveQuotesByTicker = state.liveQuotesByTicker,
             notifyDataCom = state.preferences.dividendAlertDataCom,
-            notifyDataEx = state.preferences.dividendAlertDataEx
+            notifyDataEx = state.preferences.dividendAlertDataEx,
+            notifyPaymentDay = state.preferences.dividendAlertPaymentDay,
+            persistedEvents = state.dividendEvents
         )
     }
 
@@ -295,6 +380,18 @@ fun DividendCalendarScreen(
                 onClick = { activeTab = DividendScreenTab.HISTORY },
                 text = { Text(stringResource(R.string.dividend_tab_history), maxLines = 1) },
                 modifier = Modifier.testTag("dividend_screen_tab_history")
+            )
+            Tab(
+                selected = activeTab == DividendScreenTab.AGENDA,
+                onClick = { activeTab = DividendScreenTab.AGENDA },
+                text = { Text(stringResource(R.string.dividend_tab_agenda), maxLines = 1) },
+                modifier = Modifier.testTag("dividend_screen_tab_agenda")
+            )
+            Tab(
+                selected = activeTab == DividendScreenTab.RADAR,
+                onClick = { activeTab = DividendScreenTab.RADAR },
+                text = { Text(stringResource(R.string.dividend_tab_radar), maxLines = 1) },
+                modifier = Modifier.testTag("dividend_screen_tab_radar")
             )
             Tab(
                 selected = activeTab == DividendScreenTab.MONTHLY_CONTROL,
@@ -521,7 +618,60 @@ fun DividendCalendarScreen(
                         onRequestDeleteEvent = { ev -> pendingDeleteEvent = ev },
                         onRestoreEvent = { ev -> onRestoreDividendEvent(ev.id, ev.assetTicker) },
                         onInspectDetails = { ev -> inspectingEvent = ev },
-                        onExportCsvResult = onNotify
+                        onExportCsvResult = onNotify,
+                        showNetValues = showNetValues,
+                        jcpIrrfRatePercent = state.preferences.jcpIrrfRatePercent,
+                        explanationState = dividendExplanationState,
+                        onToggleShowNet = { showNetValues = it },
+                        onUpdateJcpIrrfRate = onUpdateJcpIrrfRate,
+                        onScanUpcomingPrint = launchUpcomingPrintPicker,
+                        onExplainSummary = { onExplainDividends(historySnapshot) },
+                        onDismissExplanation = onDismissDividendExplanation
+                    )
+                }
+
+                DividendScreenTab.AGENDA -> {
+                    dividendAgendaTabItems(
+                        events = agendaAllEventsSnapshot.filteredEvents,
+                        viewMode = agendaViewMode,
+                        horizon = agendaHorizon,
+                        calendarYear = agendaYear,
+                        calendarMonthZeroBased = agendaMonthZeroBased,
+                        selectedDayOfMonth = agendaSelectedDay,
+                        showNetValues = showNetValues,
+                        lastDataUpdatedAtMillis = agendaAllEventsSnapshot.lastDataUpdatedAtMillis,
+                        onViewModeChange = { agendaViewMode = it },
+                        onHorizonChange = { agendaHorizon = it },
+                        onShiftMonth = { delta ->
+                            val next = Calendar.getInstance().apply {
+                                set(Calendar.YEAR, agendaYear)
+                                set(Calendar.MONTH, agendaMonthZeroBased)
+                                set(Calendar.DAY_OF_MONTH, 1)
+                                add(Calendar.MONTH, delta)
+                            }
+                            agendaYear = next.get(Calendar.YEAR)
+                            agendaMonthZeroBased = next.get(Calendar.MONTH)
+                            agendaSelectedDay = null
+                        },
+                        onSelectDay = { agendaSelectedDay = it },
+                        onScanUpcomingPrint = launchUpcomingPrintPicker,
+                        onInspectEvent = { ev -> inspectingEvent = ev }
+                    )
+                    item(key = "agenda_alerts_card") {
+                        DividendDateAlertCard(
+                            preferences = state.preferences,
+                            nextEvents = nextDividendDateEvents,
+                            onUpdateConfig = onUpdateDividendDateAlerts,
+                            onCheckNow = onCheckDividendDateAlertsNow,
+                            onSendTestNotification = onSendTestDividendDateAlert
+                        )
+                    }
+                }
+
+                DividendScreenTab.RADAR -> {
+                    dividendRadarTabItems(
+                        profiles = radarProfiles,
+                        onGenerateAndSaveProjections = onGenerateRadarProjections
                     )
                 }
 
@@ -697,7 +847,7 @@ fun DividendCalendarScreen(
 
                     item {
                         DataDisclaimerBanner(
-                            text = "Calendário ajustado aos dias úteis e feriados da B3 (G1: dias 1–8 • G2: 9–16 • G3: 17–24 • G4: 25–31). Prioriza a Data-Com da sua Carteira e dados ao vivo (Investidor10/Brapi)."
+                            text = "Calendário ajustado aos dias úteis e feriados da B3 (G1: dias 1–8 • G2: 9–16 • G3: 17–24 • G4: 25–31, apenas ativos mensais). Prioriza Manual > Brapi > B3 > Yahoo."
                         )
                     }
 
@@ -875,5 +1025,53 @@ fun DividendCalendarScreen(
                 onRestoreAuditEntry(auditId)
             }
         )
+    }
+
+    when (val printState = upcomingDividendRecognitionState) {
+        UpcomingDividendRecognitionUiState.Idle -> Unit
+        UpcomingDividendRecognitionUiState.Loading -> {
+            AlertDialog(
+                onDismissRequest = onDismissUpcomingDividends,
+                title = { Text("Lendo Print de Próximos Lançamentos") },
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                        Text("Extraindo ticker, Data-Com, pagamento e valores via Gemini multimodal...")
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = onDismissUpcomingDividends) { Text("Cancelar") }
+                }
+            )
+        }
+        is UpcomingDividendRecognitionUiState.Review -> {
+            UpcomingDividendReviewDialog(
+                result = printState.result,
+                onDismiss = onDismissUpcomingDividends,
+                onConfirmSave = onCommitUpcomingDividends
+            )
+        }
+        is UpcomingDividendRecognitionUiState.Error -> {
+            AlertDialog(
+                onDismissRequest = onDismissUpcomingDividends,
+                title = { Text("Não foi possível ler o print") },
+                text = { Text(printState.message) },
+                confirmButton = {
+                    Button(onClick = {
+                        onDismissUpcomingDividends()
+                        launchUpcomingPrintPicker()
+                    }) {
+                        Text("Outro Print")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = onDismissUpcomingDividends) { Text("Fechar") }
+                }
+            )
+        }
     }
 }

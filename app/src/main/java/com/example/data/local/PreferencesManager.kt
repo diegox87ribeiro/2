@@ -40,9 +40,11 @@ data class AppPreferencesState(
     val dividendAlertLeadDays: Int = 3,
     val dividendAlertDataCom: Boolean = true,
     val dividendAlertDataEx: Boolean = true,
+    val dividendAlertPaymentDay: Boolean = true,
     val dividendAlertSentKeys: Set<String> = emptySet(),
     val lastDividendAutoSyncEpochMs: Long = 0L,
-    val lastDividendAutoSyncMessage: String = ""
+    val lastDividendAutoSyncMessage: String = "",
+    val jcpIrrfRatePercent: Double = 15.0
 )
 
 class PreferencesManager(private val context: Context) {
@@ -71,9 +73,11 @@ class PreferencesManager(private val context: Context) {
         val DIV_ALERTS_LEAD_DAYS = intPreferencesKey("dividend_alerts_lead_days")
         val DIV_ALERTS_DATACOM = booleanPreferencesKey("dividend_alerts_datacom")
         val DIV_ALERTS_DATAEX = booleanPreferencesKey("dividend_alerts_dataex")
+        val DIV_ALERTS_PAYMENT_DAY = booleanPreferencesKey("dividend_alerts_payment_day")
         val DIV_ALERTS_SENT_KEYS = stringSetPreferencesKey("dividend_alerts_sent_keys")
         val DIV_LAST_AUTO_SYNC_MS = longPreferencesKey("dividend_last_auto_sync_ms")
         val DIV_LAST_AUTO_SYNC_MSG = stringPreferencesKey("dividend_last_auto_sync_msg")
+        val JCP_IRRF_RATE_PERCENT = doublePreferencesKey("jcp_irrf_rate_percent")
     }
 
     val preferencesFlow: Flow<AppPreferencesState> = context.investPrefsDataStore.data.map { prefs ->
@@ -102,9 +106,11 @@ class PreferencesManager(private val context: Context) {
             dividendAlertLeadDays = (prefs[Keys.DIV_ALERTS_LEAD_DAYS] ?: 3).coerceIn(1, 14),
             dividendAlertDataCom = prefs[Keys.DIV_ALERTS_DATACOM] ?: true,
             dividendAlertDataEx = prefs[Keys.DIV_ALERTS_DATAEX] ?: true,
+            dividendAlertPaymentDay = prefs[Keys.DIV_ALERTS_PAYMENT_DAY] ?: true,
             dividendAlertSentKeys = prefs[Keys.DIV_ALERTS_SENT_KEYS] ?: emptySet(),
             lastDividendAutoSyncEpochMs = prefs[Keys.DIV_LAST_AUTO_SYNC_MS] ?: 0L,
-            lastDividendAutoSyncMessage = prefs[Keys.DIV_LAST_AUTO_SYNC_MSG] ?: ""
+            lastDividendAutoSyncMessage = prefs[Keys.DIV_LAST_AUTO_SYNC_MSG] ?: "",
+            jcpIrrfRatePercent = (prefs[Keys.JCP_IRRF_RATE_PERCENT] ?: 15.0).coerceIn(0.0, 35.0)
         )
     }
 
@@ -190,13 +196,21 @@ class PreferencesManager(private val context: Context) {
         enabled: Boolean,
         leadDays: Int,
         notifyDataCom: Boolean,
-        notifyDataEx: Boolean
+        notifyDataEx: Boolean,
+        notifyPaymentDay: Boolean = true
     ) {
         context.investPrefsDataStore.edit {
             it[Keys.DIV_ALERTS_ENABLED] = enabled
             it[Keys.DIV_ALERTS_LEAD_DAYS] = leadDays.coerceIn(1, 14)
             it[Keys.DIV_ALERTS_DATACOM] = notifyDataCom
             it[Keys.DIV_ALERTS_DATAEX] = notifyDataEx
+            it[Keys.DIV_ALERTS_PAYMENT_DAY] = notifyPaymentDay
+        }
+    }
+
+    suspend fun setJcpIrrfRatePercent(ratePercent: Double) {
+        context.investPrefsDataStore.edit {
+            it[Keys.JCP_IRRF_RATE_PERCENT] = ratePercent.coerceIn(0.0, 35.0)
         }
     }
 

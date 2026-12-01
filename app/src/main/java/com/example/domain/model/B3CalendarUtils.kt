@@ -34,6 +34,18 @@ object B3CalendarUtils {
     }
 
     /**
+     * Se a data cair em fim de semana ou feriado nacional da B3, avança para o próximo dia útil.
+     * Usado para datas de pagamento de proventos (crédito em conta na B3/corretora).
+     */
+    fun adjustToNextOrSameB3BusinessDay(cal: Calendar): Calendar {
+        val adjusted = startOfDay(cal)
+        while (!isB3BusinessDay(adjusted)) {
+            adjusted.add(Calendar.DAY_OF_YEAR, 1)
+        }
+        return adjusted
+    }
+
+    /**
      * Retorna o próximo dia útil da B3 estritamente posterior à data informada.
      * Usado para Data-Ex a partir da Data-Com (1º pregão seguinte sem direito ao provento).
      */
@@ -69,6 +81,93 @@ object B3CalendarUtils {
         }
         val comCal = previousB3BusinessDayBefore(exCal)
         return comCal.get(Calendar.DAY_OF_MONTH).takeIf { it in 1..31 }
+    }
+
+    fun calendarSaoPaulo(year: Int, monthZeroBased: Int, day: Int): Calendar {
+        return Calendar.getInstance(saoPauloTz).apply {
+            set(Calendar.YEAR, year)
+            set(Calendar.MONTH, monthZeroBased)
+            set(Calendar.DAY_OF_MONTH, 1)
+            val maxDay = getActualMaximum(Calendar.DAY_OF_MONTH)
+            set(Calendar.DAY_OF_MONTH, day.coerceIn(1, maxDay))
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+    }
+
+    fun todaySaoPaulo(referenceMillis: Long = System.currentTimeMillis()): Calendar {
+        return Calendar.getInstance(saoPauloTz).apply {
+            timeInMillis = referenceMillis
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+    }
+
+    fun formatIso(cal: Calendar): String {
+        val sp = (cal.clone() as Calendar).apply { timeZone = saoPauloTz }
+        return String.format(
+            java.util.Locale.US,
+            "%04d-%02d-%02d",
+            sp.get(Calendar.YEAR),
+            sp.get(Calendar.MONTH) + 1,
+            sp.get(Calendar.DAY_OF_MONTH)
+        )
+    }
+
+    fun formatBr(cal: Calendar): String {
+        val sp = (cal.clone() as Calendar).apply { timeZone = saoPauloTz }
+        return String.format(
+            java.util.Locale.US,
+            "%02d/%02d/%04d",
+            sp.get(Calendar.DAY_OF_MONTH),
+            sp.get(Calendar.MONTH) + 1,
+            sp.get(Calendar.YEAR)
+        )
+    }
+
+    fun parseFlexibleDateToCalendar(raw: String): Calendar? {
+        val clean = raw.trim().substringBefore(" ").substringBefore("T")
+        if (clean.isBlank()) return null
+        val isoRegex = Regex("^(\\d{4})-(\\d{2})-(\\d{2})$")
+        isoRegex.matchEntire(clean)?.let { m ->
+            val y = m.groupValues[1].toIntOrNull() ?: return null
+            val mo = m.groupValues[2].toIntOrNull() ?: return null
+            val d = m.groupValues[3].toIntOrNull() ?: return null
+            if (mo in 1..12 && d in 1..31) return calendarSaoPaulo(y, mo - 1, d)
+        }
+        val brRegex = Regex("^(\\d{1,2})/(\\d{1,2})/(\\d{2,4})$")
+        brRegex.matchEntire(clean)?.let { m ->
+            val d = m.groupValues[1].toIntOrNull() ?: return null
+            val mo = m.groupValues[2].toIntOrNull() ?: return null
+            val yRaw = m.groupValues[3].toIntOrNull() ?: return null
+            val y = if (yRaw < 100) 2000 + yRaw else yRaw
+            if (mo in 1..12 && d in 1..31) return calendarSaoPaulo(y, mo - 1, d)
+        }
+        return null
+    }
+
+    fun normalizeToIso(raw: String): String {
+        return parseFlexibleDateToCalendar(raw)?.let(::formatIso).orEmpty()
+    }
+
+    fun isoToBr(raw: String): String {
+        return parseFlexibleDateToCalendar(raw)?.let(::formatBr) ?: raw.trim()
+    }
+
+    fun daysBetweenIso(startIso: String, endIso: String): Int? {
+        val start = parseFlexibleDateToCalendar(startIso) ?: return null
+        val end = parseFlexibleDateToCalendar(endIso) ?: return null
+        val diffMs = end.timeInMillis - start.timeInMillis
+        val dayMs = 24L * 60L * 60L * 1000L
+        return kotlin.math.round(diffMs.toDouble() / dayMs.toDouble()).toInt()
+    }
+
+    fun todayIsoSaoPaulo(referenceMillis: Long = System.currentTimeMillis()): String {
+        return formatIso(todaySaoPaulo(referenceMillis))
     }
 
     fun isBrazilianNationalHoliday(year: Int, monthZeroBased: Int, day: Int): Boolean {

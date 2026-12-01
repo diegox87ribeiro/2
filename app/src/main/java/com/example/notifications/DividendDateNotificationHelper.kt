@@ -68,6 +68,8 @@ object DividendDateNotificationHelper {
                 "${alert.ticker} tem Data-Com em ${alert.eventDateFormatted} • Garanta posição até o fechamento."
             DividendDateEventType.DATA_EX ->
                 "${alert.ticker} entra em Data-Ex em ${alert.eventDateFormatted} • Negocia ex-provento."
+            DividendDateEventType.PAYMENT_DAY ->
+                "${alert.ticker} paga proventos em ${alert.eventDateFormatted} • Confira o crédito na corretora."
         }
 
         val projSuffix = if (alert.projectedDividendBrl > 0.0) {

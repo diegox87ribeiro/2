@@ -71,24 +71,29 @@ class DividendDateAlertWorker(
             )
         }
 
+        val persistedEvents = db.dividendEventDao().getActiveDividendEvents()
+
         val upcoming = DividendDateAlertEvaluator.findUpcomingAlerts(
             realPositions = realPositions,
             marketAssets = MarketCatalogRepository.catalogAssets,
             liveQuotesByTicker = cachedQuotes,
+            persistedEvents = persistedEvents,
             leadDays = prefs.dividendAlertLeadDays,
             notifyDataCom = prefs.dividendAlertDataCom,
-            notifyDataEx = prefs.dividendAlertDataEx
+            notifyDataEx = prefs.dividendAlertDataEx,
+            notifyPaymentDay = prefs.dividendAlertPaymentDay
         )
 
         val newlySent = mutableListOf<String>()
         upcoming.forEach { alert ->
-            if (alert.dedupeKey in prefs.dividendAlertSentKeys) return@forEach
+            val milestoneKey = "${alert.dedupeKey}:${alert.milestoneLabel.ifBlank { "D-${alert.daysUntil}" }}"
+            if (milestoneKey in prefs.dividendAlertSentKeys || alert.dedupeKey in prefs.dividendAlertSentKeys) return@forEach
             val delivered = DividendDateNotificationHelper.sendDividendDateNotification(
                 context = applicationContext,
                 alert = alert
             )
             if (delivered) {
-                newlySent.add(alert.dedupeKey)
+                newlySent.add(milestoneKey)
             }
         }
 

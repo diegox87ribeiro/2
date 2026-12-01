@@ -67,7 +67,7 @@ import com.example.ui.theme.TextSecondary
 internal fun DividendDateAlertCard(
     preferences: AppPreferencesState,
     nextEvents: List<UpcomingDividendDateAlert>,
-    onUpdateConfig: (enabled: Boolean, leadDays: Int, notifyDataCom: Boolean, notifyDataEx: Boolean) -> Unit,
+    onUpdateConfig: (enabled: Boolean, leadDays: Int, notifyDataCom: Boolean, notifyDataEx: Boolean, notifyPaymentDay: Boolean) -> Unit,
     onCheckNow: () -> Unit,
     onSendTestNotification: () -> Unit,
     modifier: Modifier = Modifier
@@ -136,7 +136,7 @@ internal fun DividendDateAlertCard(
                     )
                     Text(
                         text = if (preferences.dividendAlertsEnabled) {
-                            "Offline • Avisa até ${preferences.dividendAlertLeadDays} dia(s) antes • $dueSoonCount próximo(s)"
+                            "WorkManager • D-${preferences.dividendAlertLeadDays}, D-1, Data-Com e Pgto • $dueSoonCount próximo(s)"
                         } else {
                             "Notificações locais pausadas"
                         },
@@ -154,7 +154,8 @@ internal fun DividendDateAlertCard(
                                 true,
                                 preferences.dividendAlertLeadDays,
                                 preferences.dividendAlertDataCom,
-                                preferences.dividendAlertDataEx
+                                preferences.dividendAlertDataEx,
+                                preferences.dividendAlertPaymentDay
                             )
                         }
                     } else {
@@ -162,7 +163,8 @@ internal fun DividendDateAlertCard(
                             false,
                             preferences.dividendAlertLeadDays,
                             preferences.dividendAlertDataCom,
-                            preferences.dividendAlertDataEx
+                            preferences.dividendAlertDataEx,
+                            preferences.dividendAlertPaymentDay
                         )
                     }
                 },
@@ -184,13 +186,16 @@ internal fun DividendDateAlertCard(
                     color = TextSecondary
                 )
                 Spacer(Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     FilterChip(
                         selected = preferences.dividendAlertDataCom,
                         onClick = {
                             val nextCom = !preferences.dividendAlertDataCom
-                            if (!nextCom && !preferences.dividendAlertDataEx) return@FilterChip
-                            onUpdateConfig(true, preferences.dividendAlertLeadDays, nextCom, preferences.dividendAlertDataEx)
+                            if (!nextCom && !preferences.dividendAlertDataEx && !preferences.dividendAlertPaymentDay) return@FilterChip
+                            onUpdateConfig(true, preferences.dividendAlertLeadDays, nextCom, preferences.dividendAlertDataEx, preferences.dividendAlertPaymentDay)
                         },
                         label = { Text("Data-Com") },
                         colors = FilterChipDefaults.filterChipColors(
@@ -203,8 +208,8 @@ internal fun DividendDateAlertCard(
                         selected = preferences.dividendAlertDataEx,
                         onClick = {
                             val nextEx = !preferences.dividendAlertDataEx
-                            if (!nextEx && !preferences.dividendAlertDataCom) return@FilterChip
-                            onUpdateConfig(true, preferences.dividendAlertLeadDays, preferences.dividendAlertDataCom, nextEx)
+                            if (!nextEx && !preferences.dividendAlertDataCom && !preferences.dividendAlertPaymentDay) return@FilterChip
+                            onUpdateConfig(true, preferences.dividendAlertLeadDays, preferences.dividendAlertDataCom, nextEx, preferences.dividendAlertPaymentDay)
                         },
                         label = { Text("Data-Ex") },
                         colors = FilterChipDefaults.filterChipColors(
@@ -212,6 +217,20 @@ internal fun DividendDateAlertCard(
                             selectedLabelColor = ElectricCyan
                         ),
                         modifier = Modifier.testTag("dividend_alert_toggle_dataex")
+                    )
+                    FilterChip(
+                        selected = preferences.dividendAlertPaymentDay,
+                        onClick = {
+                            val nextPay = !preferences.dividendAlertPaymentDay
+                            if (!nextPay && !preferences.dividendAlertDataCom && !preferences.dividendAlertDataEx) return@FilterChip
+                            onUpdateConfig(true, preferences.dividendAlertLeadDays, preferences.dividendAlertDataCom, preferences.dividendAlertDataEx, nextPay)
+                        },
+                        label = { Text("Dia do Pagamento") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = AmberGold.copy(alpha = 0.18f),
+                            selectedLabelColor = AmberGold
+                        ),
+                        modifier = Modifier.testTag("dividend_alert_toggle_payment")
                     )
                 }
 
@@ -235,7 +254,8 @@ internal fun DividendDateAlertCard(
                                     true,
                                     days,
                                     preferences.dividendAlertDataCom,
-                                    preferences.dividendAlertDataEx
+                                    preferences.dividendAlertDataEx,
+                                    preferences.dividendAlertPaymentDay
                                 )
                             },
                             label = { Text(if (days == 1) "1 dia" else "$days dias") },

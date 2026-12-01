@@ -67,6 +67,7 @@ enum class DividendSortColumn(val label: String) {
     UNIT_AMOUNT("Valor/Cota"),
     QUANTITY("Qtd"),
     TOTAL_AMOUNT("Valor Total"),
+    EVENT_YIELD("Yield"),
     STATUS("Status")
 }
 
@@ -78,6 +79,9 @@ data class DividendFilterState(
     val searchQuery: String = "",
     val selectedStatus: DividendStatus? = null,
     val selectedType: DividendEventType? = null,
+    val selectedAssetClass: AssetClass? = null,
+    val selectedGroup: DataComGroup? = null,
+    val onlyMyPortfolio: Boolean = false,
     val showCancelled: Boolean = false,
     val sortColumn: DividendSortColumn = DividendSortColumn.PAYMENT_DATE,
     val sortAscending: Boolean = false
@@ -90,6 +94,9 @@ data class DividendFilterState(
             searchQuery.isBlank() &&
             selectedStatus == null &&
             selectedType == null &&
+            selectedAssetClass == null &&
+            selectedGroup == null &&
+            !onlyMyPortfolio &&
             !showCancelled &&
             sortColumn == DividendSortColumn.PAYMENT_DATE &&
             !sortAscending
@@ -119,8 +126,26 @@ data class DividendDisplayEvent(
     val userEdited: Boolean,
     val syncDivergenceNote: String,
     val notes: String,
-    val legacyOperationId: Long?
-)
+    val legacyOperationId: Long?,
+    val dataComDate: String = "",
+    val dataComDateIso: String = "",
+    val exDateIso: String = "",
+    val paymentDateIso: String = "",
+    val grossTotalCents: Long = 0L,
+    val netTotalCents: Long = 0L,
+    val irrfRatePercent: Double = 0.0,
+    val eventYieldPercent: Double = 0.0,
+    val daysUntilDataCom: Int? = null,
+    val daysUntilPayment: Int? = null,
+    val dataComGroup: DataComGroup? = null,
+    val confidenceLevel: ProjectionConfidence? = null,
+    val sourceUpdatedAtMillis: Long = 0L
+) {
+    val grossTotalBrl: Double
+        get() = if (grossTotalCents > 0L) grossTotalCents / 100.0 else totalAmount
+    val netTotalBrl: Double
+        get() = if (netTotalCents > 0L || grossTotalCents > 0L) netTotalCents / 100.0 else totalAmount
+}
 
 data class MonthlyThreeSeriesPoint(
     val year: Int,
@@ -150,7 +175,23 @@ data class DividendHistorySnapshot(
     val projectedPaymentsCount: Int,
     val nextExpectedPayment: DividendDisplayEvent?,
     val largestReceivedPayment: DividendDisplayEvent?,
-    val monthlySeries: List<MonthlyThreeSeriesPoint>
+    val monthlySeries: List<MonthlyThreeSeriesPoint>,
+    val totalReceivedNetBrl: Double = totalReceivedBrl,
+    val totalConfirmedNetBrl: Double = totalConfirmedBrl,
+    val totalProjectedNetBrl: Double = totalProjectedBrl,
+    val receivedThisMonthGrossBrl: Double = 0.0,
+    val receivedThisMonthNetBrl: Double = 0.0,
+    val confirmedPendingGrossBrl: Double = totalConfirmedBrl,
+    val confirmedPendingNetBrl: Double = totalConfirmedBrl,
+    val projectedGrossBrl: Double = totalProjectedBrl,
+    val projectedNetBrl: Double = totalProjectedBrl,
+    val yearTotalGrossBrl: Double = 0.0,
+    val yearTotalNetBrl: Double = 0.0,
+    val yieldOnCostPercent: Double = 0.0,
+    val dyOnCurrentPricePercent: Double = 0.0,
+    val projectedVsReceivedDeltaBrl: Double = 0.0,
+    val divergencesCount: Int = 0,
+    val lastDataUpdatedAtMillis: Long = 0L
 )
 
 data class RecalculatedPositionResult(
@@ -274,10 +315,14 @@ object DividendHistoryEngine {
         liveQuotesByTicker: Map<String, LiveMarketQuote>,
         filter: DividendFilterState,
         referenceYmd: Triple<Int, Int, Int> = currentYmd(),
-        projectionHorizonMonths: Int = 6
+        projectionHorizonMonths: Int = 6,
+        operations: List<PortfolioOperationEntity> = emptyList(),
+        jcpIrrfRatePercent: Double = 15.0
     ): DividendHistorySnapshot {
         val (refYear, refMonth, refDay) = referenceYmd
         val refYmdInt = ymdToInt(refYear, refMonth, refDay)
+        val refCal = B3CalendarUtils.calendarSaoPaulo(refYear, refMonth - 1, refDay)
+        val refMillis = refCal.timeInMillis
 
         val positionsByTicker = realPositions
             .filter { it.portfolioType == PortfolioType.REAL && it.ticker.isNotBlank() }
@@ -293,45 +338,107 @@ object DividendHistoryEngine {
             val ticker = entity.assetTicker.trim().uppercase(Locale.ROOT)
             val pos = positionsByTicker[ticker]
             val cat = catalogByTicker[ticker]
+            val live = liveQuotesByTicker[ticker]
             val status = DividendStatus.fromCode(entity.status)
             val type = DividendEventType.fromCode(entity.eventType)
-            val parsedDate = parseDateToYmd(entity.paymentDate)
-                ?: parseDateToYmd(entity.exDate)
+            val parsedDate = parseDateToYmd(entity.paymentDateIso.ifBlank { entity.paymentDate })
+                ?: parseDateToYmd(entity.exDateIso.ifBlank { entity.exDate })
+                ?: parseDateToYmd(entity.dataComDateIso)
                 ?: referenceYmd
             val (y, m, d) = parsedDate
             if (status != DividendStatus.CANCELLED) {
                 occupiedTickerMonths.add(Triple(ticker, y, m))
             }
-            val computedTotal = if (entity.totalAmount > 0.0) {
-                entity.totalAmount
-            } else {
-                entity.unitAmount * entity.quantityReference.coerceAtLeast(1.0)
+
+            val currentPrice = when {
+                live != null && live.price > 0.0 -> live.price
+                pos != null && pos.hasMarketPrice && pos.currentPrice > 0.0 -> pos.currentPrice
+                cat != null && cat.price > 0.0 -> cat.price
+                pos != null && pos.averagePrice > 0.0 -> pos.averagePrice
+                else -> 0.0
             }
+
+            val rot = DividendAnalyticsEngine.computeRotationWindow(
+                dataComDateRaw = entity.dataComDateIso,
+                exDateRaw = entity.exDateIso.ifBlank { entity.exDate },
+                paymentDateRaw = entity.paymentDateIso.ifBlank { entity.paymentDate }.ifBlank { formatDateBr(d, m, y) },
+                unitAmount = entity.unitAmount,
+                currentPriceBrl = currentPrice,
+                referenceMillis = refMillis
+            )
+
+            // Para eventos não-editados manualmente, recalcula elegibilidade no fechamento da Data-Com quando há histórico de trades
+            val effectiveQty = if (!entity.userEdited && status != DividendStatus.RECEIVED && operations.isNotEmpty() && rot.buyUntilDateIso.isNotBlank()) {
+                val eligible = DividendAnalyticsEngine.computeEligibleQuantityAtDataCom(
+                    ticker = ticker,
+                    dataComDateRaw = rot.buyUntilDateIso,
+                    operations = operations,
+                    fallbackPositionQuantity = entity.quantityReference.takeIf { it > 0.0 } ?: (pos?.quantity ?: 0.0)
+                )
+                eligible.takeIf { it > 0.0 } ?: entity.quantityReference
+            } else {
+                entity.quantityReference
+            }
+
+            val computedTotal = when {
+                entity.totalAmount > 0.0 -> entity.totalAmount
+                entity.unitAmount > 0.0 && effectiveQty > 0.0 -> entity.unitAmount * effectiveQty
+                else -> 0.0
+            }
+
+            val amounts = DividendAnalyticsEngine.computeGrossAndNetCents(
+                eventType = type,
+                unitAmount = entity.unitAmount,
+                quantity = effectiveQty,
+                explicitGrossTotalBrl = if (entity.grossTotalCents > 0L) entity.grossTotalCents / 100.0 else computedTotal,
+                jcpIrrfRatePercent = if (entity.irrfRatePercent > 0.0 && type == DividendEventType.JCP) entity.irrfRatePercent else jcpIrrfRatePercent
+            )
+
+            val isMonthlyRecurring = entity.isRecurring || (pos?.isCyclical == true)
+            val resolvedComDay = B3CalendarUtils.parseFlexibleDateToCalendar(rot.buyUntilDateIso)?.get(Calendar.DAY_OF_MONTH)
+                ?: pos?.dataComDay
+                ?: live?.dataComDay
+                ?: cat?.dataComDay
+            val resolvedGroup = DataComGroup.fromDay(resolvedComDay, isCyclical = isMonthlyRecurring)
+
             DividendDisplayEvent(
                 id = entity.id,
-                isAutoGeneratedProjection = false,
+                isAutoGeneratedProjection = entity.isAutoGeneratedProjection,
                 assetTicker = ticker,
                 assetName = pos?.name ?: cat?.name ?: ticker,
                 assetClass = pos?.assetClass ?: cat?.assetClass,
                 isAssetInPortfolio = pos != null,
                 eventType = type,
                 status = status,
-                exDate = entity.exDate,
-                paymentDate = entity.paymentDate.ifBlank { formatDateBr(d, m, y) },
+                exDate = rot.sellFromDateBr.ifBlank { entity.exDate },
+                paymentDate = rot.paymentDateBr.ifBlank { entity.paymentDate.ifBlank { formatDateBr(d, m, y) } },
                 sortYmd = ymdToInt(y, m, d),
                 year = y,
                 monthIndex = (m - 1).coerceIn(0, 11),
                 unitAmount = entity.unitAmount,
-                quantityReference = entity.quantityReference,
-                totalAmount = computedTotal,
+                quantityReference = effectiveQty,
+                totalAmount = amounts.grossBrl,
                 source = entity.source.ifBlank { "Manual" },
                 sourceReference = entity.sourceReference,
-                isRecurring = entity.isRecurring || (pos?.isCyclical == true),
+                isRecurring = isMonthlyRecurring,
                 estimated = entity.estimated || status == DividendStatus.PROJECTED,
                 userEdited = entity.userEdited,
                 syncDivergenceNote = entity.syncDivergenceNote,
                 notes = entity.notes,
-                legacyOperationId = entity.legacyOperationId
+                legacyOperationId = entity.legacyOperationId,
+                dataComDate = rot.buyUntilDateBr,
+                dataComDateIso = rot.buyUntilDateIso,
+                exDateIso = rot.sellFromDateIso,
+                paymentDateIso = rot.paymentDateIso,
+                grossTotalCents = amounts.grossCents,
+                netTotalCents = amounts.netCents,
+                irrfRatePercent = amounts.appliedIrrfRatePercent,
+                eventYieldPercent = rot.eventYieldPercent,
+                daysUntilDataCom = rot.daysUntilDataCom,
+                daysUntilPayment = rot.daysUntilPayment,
+                dataComGroup = resolvedGroup,
+                confidenceLevel = ProjectionConfidence.fromCode(entity.confidenceLevel),
+                sourceUpdatedAtMillis = entity.sourceUpdatedAtMillis.takeIf { it > 0L } ?: entity.updatedAt
             )
         }
 
@@ -361,9 +468,8 @@ object DividendHistoryEngine {
                     ?: cat?.dy12m?.takeIf { it > 0.0 }
                     ?: 0.0
 
-                // Prioriza histórico recente/último dividendo real; se ausente, usa DY mensal estimado
-                val historicalUnitAvg = receivedHistoryByTicker[ticker]
-                    ?.take(3)
+                val historicalUnits = receivedHistoryByTicker[ticker]
+                    ?.take(6)
                     ?.mapNotNull { ev ->
                         when {
                             ev.unitAmount > 0.0 && ev.quantityReference > 1.0 -> ev.unitAmount
@@ -371,39 +477,83 @@ object DividendHistoryEngine {
                             else -> null
                         }
                     }
-                    ?.takeIf { it.isNotEmpty() }
-                    ?.average()
+                    .orEmpty()
+                val historicalUnitMedian = if (historicalUnits.isNotEmpty()) {
+                    DividendProjectionRadar.medianDouble(historicalUnits)
+                } else {
+                    null
+                }
 
                 val perUnitMonthly = when {
                     live?.lastDividendBrl != null && live.lastDividendBrl > 0.0 -> live.lastDividendBrl
-                    historicalUnitAvg != null && historicalUnitAvg > 0.0 -> historicalUnitAvg
+                    historicalUnitMedian != null && historicalUnitMedian > 0.0 -> historicalUnitMedian
                     estimatedDy > 0.0 && basePrice > 0.0 -> (basePrice * (estimatedDy / 100.0)) / 12.0
                     else -> 0.0
                 }
 
                 if (perUnitMonthly <= 0.0) return@forEach
 
-                val totalMonthly = perUnitMonthly * pos.quantity
-                val exDay = pos.dataComDay?.takeIf { it in 1..31 }
+                val comDay = pos.dataComDay?.takeIf { it in 1..31 }
                     ?: live?.dataComDay?.takeIf { it in 1..31 }
                     ?: cat?.dataComDay?.takeIf { it in 1..31 }
                     ?: 10
                 val payDay = live?.paymentDay?.takeIf { it in 1..31 }
-                    ?: ((exDay + 7).coerceAtMost(28))
+                    ?: ((comDay + 7).coerceAtMost(28))
 
                 val eventType = DividendEventType.infer(pos.assetClass, "")
+                val grp = DataComGroup.fromDay(comDay, isCyclical = true)
 
                 for (offset in 0 until projectionHorizonMonths) {
                     val (projYear, projMonth) = addMonthsToYm(refYear, refMonth, offset)
-                    val maxDay = daysInMonth(projYear, projMonth)
-                    val clampedPayDay = payDay.coerceAtMost(maxDay)
-                    val clampedExDay = exDay.coerceAtMost(maxDay)
-                    val projYmdInt = ymdToInt(projYear, projMonth, clampedPayDay)
+                    val rawComCal = B3CalendarUtils.calendarSaoPaulo(projYear, projMonth - 1, comDay)
+                    val comCal = B3CalendarUtils.adjustToPreviousOrSameB3BusinessDay(rawComCal)
+                    val exCal = B3CalendarUtils.nextB3BusinessDayAfter(comCal)
+                    val rawPayCal = B3CalendarUtils.calendarSaoPaulo(projYear, projMonth - 1, payDay)
+                    val payCal = if (rawPayCal.before(exCal)) {
+                        B3CalendarUtils.adjustToNextOrSameB3BusinessDay(
+                            (comCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 10) }
+                        )
+                    } else {
+                        B3CalendarUtils.adjustToNextOrSameB3BusinessDay(rawPayCal)
+                    }
 
-                    // Projeções são sempre futuras ou do mês corrente ainda não pago/confirmado
+                    val payY = payCal.get(Calendar.YEAR)
+                    val payM = payCal.get(Calendar.MONTH) + 1
+                    val payD = payCal.get(Calendar.DAY_OF_MONTH)
+                    val projYmdInt = ymdToInt(payY, payM, payD)
+
                     if (offset == 0 && projYmdInt < refYmdInt) continue
-                    // Garante exclusividade mútua: nunca duplica mês que já tem RECEBIDO, CONFIRMADO ou PROJETADO manual
-                    if (Triple(ticker, projYear, projMonth) in occupiedTickerMonths) continue
+                    if (Triple(ticker, payY, payM) in occupiedTickerMonths) continue
+
+                    val comIso = B3CalendarUtils.formatIso(comCal)
+                    val exIso = B3CalendarUtils.formatIso(exCal)
+                    val payIso = B3CalendarUtils.formatIso(payCal)
+
+                    val eligibleQty = if (operations.isNotEmpty()) {
+                        DividendAnalyticsEngine.computeEligibleQuantityAtDataCom(
+                            ticker = ticker,
+                            dataComDateRaw = comIso,
+                            operations = operations,
+                            fallbackPositionQuantity = pos.quantity
+                        ).takeIf { it > 0.0 } ?: pos.quantity
+                    } else {
+                        pos.quantity
+                    }
+
+                    val amounts = DividendAnalyticsEngine.computeGrossAndNetCents(
+                        eventType = eventType,
+                        unitAmount = perUnitMonthly,
+                        quantity = eligibleQty,
+                        jcpIrrfRatePercent = jcpIrrfRatePercent
+                    )
+                    val rot = DividendAnalyticsEngine.computeRotationWindow(
+                        dataComDateRaw = comIso,
+                        exDateRaw = exIso,
+                        paymentDateRaw = payIso,
+                        unitAmount = perUnitMonthly,
+                        currentPriceBrl = basePrice,
+                        referenceMillis = refMillis
+                    )
 
                     autoProjected.add(
                         DividendDisplayEvent(
@@ -415,22 +565,35 @@ object DividendHistoryEngine {
                             isAssetInPortfolio = true,
                             eventType = eventType,
                             status = DividendStatus.PROJECTED,
-                            exDate = formatDateBr(clampedExDay, projMonth, projYear),
-                            paymentDate = formatDateBr(clampedPayDay, projMonth, projYear),
+                            exDate = rot.sellFromDateBr,
+                            paymentDate = rot.paymentDateBr,
                             sortYmd = projYmdInt,
-                            year = projYear,
-                            monthIndex = projMonth - 1,
+                            year = payY,
+                            monthIndex = payM - 1,
                             unitAmount = perUnitMonthly,
-                            quantityReference = pos.quantity,
-                            totalAmount = totalMonthly,
+                            quantityReference = eligibleQty,
+                            totalAmount = amounts.grossBrl,
                             source = "Projeção Recorrente",
-                            sourceReference = "auto_proj_${ticker}_${projYear}_${projMonth}",
+                            sourceReference = "auto_proj_${ticker}_${payY}_${payM}",
                             isRecurring = true,
                             estimated = true,
                             userEdited = false,
                             syncDivergenceNote = "",
-                            notes = "Estimativa automática baseada na recorrência do ativo",
-                            legacyOperationId = null
+                            notes = "Estimativa determinística ajustada por dia útil B3",
+                            legacyOperationId = null,
+                            dataComDate = rot.buyUntilDateBr,
+                            dataComDateIso = rot.buyUntilDateIso,
+                            exDateIso = rot.sellFromDateIso,
+                            paymentDateIso = rot.paymentDateIso,
+                            grossTotalCents = amounts.grossCents,
+                            netTotalCents = amounts.netCents,
+                            irrfRatePercent = amounts.appliedIrrfRatePercent,
+                            eventYieldPercent = rot.eventYieldPercent,
+                            daysUntilDataCom = rot.daysUntilDataCom,
+                            daysUntilPayment = rot.daysUntilPayment,
+                            dataComGroup = grp,
+                            confidenceLevel = if (historicalUnits.size >= 6) ProjectionConfidence.ALTA else ProjectionConfidence.MEDIA,
+                            sourceUpdatedAtMillis = live?.fetchedAtMillis ?: refMillis
                         )
                     )
                 }
@@ -438,7 +601,6 @@ object DividendHistoryEngine {
 
         val allCombined = persistedDisplay + autoProjected
 
-        // Tickers disponíveis (inclui ativos com apenas dividendos cadastrados)
         val allTickers = (positionsByTicker.keys + allCombined.map { it.assetTicker })
             .filter { it.isNotBlank() }
             .distinct()
@@ -449,7 +611,6 @@ object DividendHistoryEngine {
             .filter { it.isNotBlank() && it !in positionsByTicker }
             .toSet()
 
-        // Janela de datas do filtro de período
         val (minYmd, maxYmd) = resolvePeriodBounds(filter, referenceYmd)
 
         val searchClean = filter.searchQuery.trim().uppercase(Locale.ROOT)
@@ -457,6 +618,9 @@ object DividendHistoryEngine {
             if (!filter.showCancelled && ev.status == DividendStatus.CANCELLED) return@filter false
             if (filter.selectedStatus != null && ev.status != filter.selectedStatus) return@filter false
             if (filter.selectedType != null && ev.eventType != filter.selectedType) return@filter false
+            if (filter.selectedAssetClass != null && ev.assetClass != filter.selectedAssetClass) return@filter false
+            if (filter.selectedGroup != null && ev.dataComGroup != filter.selectedGroup) return@filter false
+            if (filter.onlyMyPortfolio && !ev.isAssetInPortfolio) return@filter false
             if (!filter.selectedTicker.isNullOrBlank() &&
                 !ev.assetTicker.equals(filter.selectedTicker.trim(), ignoreCase = true)
             ) return@filter false
@@ -473,21 +637,59 @@ object DividendHistoryEngine {
 
         val sorted = sortEvents(filtered, filter.sortColumn, filter.sortAscending)
 
-        // KPIs estritamente independentes (nunca somam projetado/confirmado como dinheiro recebido)
+        // KPIs estritamente independentes (Bruto e Líquido via centavos exatos)
         val receivedEvents = sorted.filter { it.status == DividendStatus.RECEIVED }
         val confirmedEvents = sorted.filter { it.status == DividendStatus.CONFIRMED }
         val projectedEvents = sorted.filter { it.status == DividendStatus.PROJECTED }
 
-        val totalReceived = receivedEvents.sumOf { it.totalAmount }
-        val totalConfirmed = confirmedEvents.sumOf { it.totalAmount }
-        val totalProjected = projectedEvents.sumOf { it.totalAmount }
+        val totalReceivedGross = receivedEvents.sumOf { it.grossTotalCents } / 100.0
+        val totalReceivedNet = receivedEvents.sumOf { it.netTotalCents } / 100.0
+        val totalConfirmedGross = confirmedEvents.sumOf { it.grossTotalCents } / 100.0
+        val totalConfirmedNet = confirmedEvents.sumOf { it.netTotalCents } / 100.0
+        val totalProjectedGross = projectedEvents.sumOf { it.grossTotalCents } / 100.0
+        val totalProjectedNet = projectedEvents.sumOf { it.netTotalCents } / 100.0
+
+        val receivedThisMonthEvents = allCombined.filter {
+            it.status == DividendStatus.RECEIVED && it.year == refYear && it.monthIndex == (refMonth - 1)
+        }
+        val receivedThisMonthGross = receivedThisMonthEvents.sumOf { it.grossTotalCents } / 100.0
+        val receivedThisMonthNet = receivedThisMonthEvents.sumOf { it.netTotalCents } / 100.0
+
+        val yearEvents = allCombined.filter {
+            it.year == refYear && it.status != DividendStatus.CANCELLED
+        }
+        val yearReceivedGross = yearEvents.filter { it.status == DividendStatus.RECEIVED }.sumOf { it.grossTotalCents } / 100.0
+        val yearReceivedNet = yearEvents.filter { it.status == DividendStatus.RECEIVED }.sumOf { it.netTotalCents } / 100.0
+        val yearConfirmedGross = yearEvents.filter { it.status == DividendStatus.CONFIRMED }.sumOf { it.grossTotalCents } / 100.0
+        val yearConfirmedNet = yearEvents.filter { it.status == DividendStatus.CONFIRMED }.sumOf { it.netTotalCents } / 100.0
+        val yearTotalGross = yearReceivedGross + yearConfirmedGross
+        val yearTotalNet = yearReceivedNet + yearConfirmedNet
+
+        // Anualizado para YoC e DY sobre preço atual
+        val totalPortfolioCost = positionsByTicker.values.sumOf { it.totalCostBrl }.coerceAtLeast(0.0)
+        val totalPortfolioCurrent = positionsByTicker.values.sumOf { it.totalCurrentBrl }.coerceAtLeast(0.0)
+        val trailing12mBase = (totalReceivedGross + totalConfirmedGross + totalProjectedGross).coerceAtLeast(yearTotalGross)
+        val annualizedIncome = if (filter.period == DividendPeriodFilter.LAST_12M || filter.period == DividendPeriodFilter.CURRENT_YEAR) {
+            trailing12mBase
+        } else {
+            val annualFromAll = allCombined
+                .filter { it.year == refYear && it.status != DividendStatus.CANCELLED }
+                .sumOf { it.grossTotalCents } / 100.0
+            annualFromAll.coerceAtLeast(trailing12mBase)
+        }
+        val yocPct = if (totalPortfolioCost > 0.0 && annualizedIncome > 0.0) {
+            (annualizedIncome / totalPortfolioCost) * 100.0
+        } else 0.0
+        val dyCurrentPct = if (totalPortfolioCurrent > 0.0 && annualizedIncome > 0.0) {
+            (annualizedIncome / totalPortfolioCurrent) * 100.0
+        } else 0.0
 
         val distinctReceivedMonths = receivedEvents
             .map { it.year * 12 + it.monthIndex }
             .distinct()
             .size
         val monthlyAvgReceived = if (distinctReceivedMonths > 0) {
-            totalReceived / distinctReceivedMonths.toDouble()
+            totalReceivedGross / distinctReceivedMonths.toDouble()
         } else {
             0.0
         }
@@ -509,20 +711,43 @@ object DividendHistoryEngine {
             referenceYmd = referenceYmd
         )
 
+        val divergencesCount = sorted.count { it.syncDivergenceNote.isNotBlank() }
+        val projectedVsReceivedDelta = totalReceivedGross - totalProjectedGross
+        val lastUpdatedMillis = maxOf(
+            liveQuotesByTicker.values.maxOfOrNull { it.fetchedAtMillis } ?: 0L,
+            persistedDisplay.maxOfOrNull { it.sourceUpdatedAtMillis } ?: 0L
+        )
+
         return DividendHistorySnapshot(
             filteredEvents = sorted,
             allAvailableTickers = allTickers,
             dividendOnlyTickers = dividendOnlyTickers,
-            totalReceivedBrl = totalReceived,
-            totalConfirmedBrl = totalConfirmed,
-            totalProjectedBrl = totalProjected,
+            totalReceivedBrl = totalReceivedGross,
+            totalConfirmedBrl = totalConfirmedGross,
+            totalProjectedBrl = totalProjectedGross,
             monthlyAverageReceivedBrl = monthlyAvgReceived,
             receivedPaymentsCount = receivedEvents.size,
             confirmedPaymentsCount = confirmedEvents.size,
             projectedPaymentsCount = projectedEvents.size,
             nextExpectedPayment = nextExpected,
             largestReceivedPayment = largestReceived,
-            monthlySeries = monthlySeries
+            monthlySeries = monthlySeries,
+            totalReceivedNetBrl = totalReceivedNet,
+            totalConfirmedNetBrl = totalConfirmedNet,
+            totalProjectedNetBrl = totalProjectedNet,
+            receivedThisMonthGrossBrl = receivedThisMonthGross,
+            receivedThisMonthNetBrl = receivedThisMonthNet,
+            confirmedPendingGrossBrl = totalConfirmedGross,
+            confirmedPendingNetBrl = totalConfirmedNet,
+            projectedGrossBrl = totalProjectedGross,
+            projectedNetBrl = totalProjectedNet,
+            yearTotalGrossBrl = yearTotalGross,
+            yearTotalNetBrl = yearTotalNet,
+            yieldOnCostPercent = yocPct,
+            dyOnCurrentPricePercent = dyCurrentPct,
+            projectedVsReceivedDeltaBrl = projectedVsReceivedDelta,
+            divergencesCount = divergencesCount,
+            lastDataUpdatedAtMillis = lastUpdatedMillis
         )
     }
 
@@ -575,13 +800,14 @@ object DividendHistoryEngine {
         val comparator = when (column) {
             DividendSortColumn.PAYMENT_DATE -> compareBy<DividendDisplayEvent> { it.sortYmd }.thenBy { it.assetTicker }
             DividendSortColumn.EX_DATE -> compareBy<DividendDisplayEvent> {
-                parseDateToYmd(it.exDate)?.let { (y, m, d) -> ymdToInt(y, m, d) } ?: it.sortYmd
+                parseDateToYmd(it.dataComDate.ifBlank { it.exDate })?.let { (y, m, d) -> ymdToInt(y, m, d) } ?: it.sortYmd
             }.thenBy { it.assetTicker }
             DividendSortColumn.TICKER -> compareBy<DividendDisplayEvent> { it.assetTicker }.thenByDescending { it.sortYmd }
             DividendSortColumn.TYPE -> compareBy<DividendDisplayEvent> { it.eventType.label }.thenByDescending { it.sortYmd }
             DividendSortColumn.UNIT_AMOUNT -> compareBy<DividendDisplayEvent> { it.unitAmount }
             DividendSortColumn.QUANTITY -> compareBy<DividendDisplayEvent> { it.quantityReference }
             DividendSortColumn.TOTAL_AMOUNT -> compareBy<DividendDisplayEvent> { it.totalAmount }
+            DividendSortColumn.EVENT_YIELD -> compareBy<DividendDisplayEvent> { it.eventYieldPercent }.thenByDescending { it.totalAmount }
             DividendSortColumn.STATUS -> compareBy<DividendDisplayEvent> { it.status.ordinal }.thenByDescending { it.sortYmd }
         }
         return if (ascending) events.sortedWith(comparator) else events.sortedWith(comparator.reversed())

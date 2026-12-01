@@ -68,6 +68,10 @@ interface AiRepository {
         audioBytes: ByteArray,
         mimeType: String
     ): String
+
+    suspend fun explainDividendSummary(
+        calculatedSummaryPrompt: String
+    ): String
 }
 
 /**
@@ -102,6 +106,12 @@ class PlaceholderAiRepository : AiRepository {
         mimeType: String
     ): String {
         throw IllegalStateException("Transcrição de áudio requer Firebase AI Logic ativo.")
+    }
+
+    override suspend fun explainDividendSummary(
+        calculatedSummaryPrompt: String
+    ): String {
+        return "Resumo indisponível offline. Conecte-se ao Firebase AI Logic para gerar a explicação em linguagem natural dos números já calculados."
     }
 
     override suspend fun generateRecommendation(

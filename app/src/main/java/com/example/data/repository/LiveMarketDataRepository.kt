@@ -562,28 +562,27 @@ class LiveMarketDataRepository(
 
         try {
             coroutineScope {
+                val brapiDeferred = async { fetchFromBrapi(ticker) }
                 val b3Deferred = async { fetchFromB3(ticker) }
                 val yahooDeferred = async { fetchFromYahoo(ticker) }
-                val brapiDeferred = async { fetchFromBrapi(ticker) }
-                val inv10Deferred = async { fetchFromInvestidor10(ticker) }
 
+                val brapiRes = brapiDeferred.await()
                 val b3Res = b3Deferred.await()
                 val yahooRes = yahooDeferred.await()
-                val brapiRes = brapiDeferred.await()
-                val inv10Res = inv10Deferred.await()
 
-                val advfnRes = if (b3Res?.price == null && yahooRes?.price == null && brapiRes?.price == null && inv10Res?.price == null) {
+                val advfnRes = if (brapiRes?.price == null && b3Res?.price == null && yahooRes?.price == null) {
                     fetchFromAdvfn(ticker)
                 } else {
                     null
                 }
 
-                val partials = listOfNotNull(b3Res, yahooRes, brapiRes, inv10Res, advfnRes)
-                val priceSource = listOfNotNull(b3Res, yahooRes, brapiRes, inv10Res, advfnRes)
+                // Prioridade oficial de fontes: Brapi > B3 > Yahoo (Investidor10 apenas via link externo ou importação de arquivo salvo)
+                val partials = listOfNotNull(brapiRes, b3Res, yahooRes, advfnRes)
+                val priceSource = listOfNotNull(b3Res, brapiRes, yahooRes, advfnRes)
                     .firstOrNull { (it.price ?: 0.0) > 0.0 }
                     ?: return@coroutineScope Result.failure(
                         IllegalStateException(
-                            "Não foi possível obter cotação em tempo real para $ticker na B3, ADVFN ou Yahoo Finance. Verifique sua conexão ou o código do ativo."
+                            "Não foi possível obter cotação em tempo real para $ticker na Brapi, B3 ou Yahoo Finance. Verifique sua conexão ou o código do ativo."
                         )
                     )
 
@@ -608,18 +607,18 @@ class LiveMarketDataRepository(
                 val consulted = partials.map { it.sourceName }.distinct()
                 val company = partials.firstNotNullOfOrNull { it.companyName } ?: ticker
 
-                // Prioriza dados oficiais de Data-Com (Investidor10 > Brapi lastDatePrior > dia útil B3 anterior à Data-Ex do Yahoo)
-                val divOrdered = listOfNotNull(inv10Res, brapiRes, yahooRes)
+                // Prioridade de proventos: Brapi > B3 > Yahoo (sem scraping automático do Investidor10)
+                val divOrdered = listOfNotNull(brapiRes, b3Res, yahooRes)
                 val bestLastDividend = divOrdered.firstNotNullOfOrNull { it.lastDividendBrl }
                 val bestDivHistory = divOrdered.firstOrNull { it.dividendHistory6m.isNotEmpty() }?.dividendHistory6m.orEmpty()
                 val bestDivConsistency = divOrdered.firstNotNullOfOrNull { it.dividendConsistencyMonths }
-                val bestDataComDay = inv10Res?.dataComDay
-                    ?: brapiRes?.dataComDay
+                val bestDataComDay = brapiRes?.dataComDay
+                    ?: b3Res?.dataComDay
                     ?: yahooRes?.derivedDataComFromExDay
                 val bestDataExDay = yahooRes?.dataExDay
                 val bestPaymentDay = divOrdered.firstNotNullOfOrNull { it.paymentDay }
-                val bestDy12m = (inv10Res?.dividendYield12m
-                    ?: brapiRes?.dividendYield12m
+                val bestDy12m = (brapiRes?.dividendYield12m
+                    ?: b3Res?.dividendYield12m
                     ?: yahooRes?.dividendYield12m)?.takeIf { it in 0.01..80.0 }
                 val bestPvp = partials.firstNotNullOfOrNull { it.priceToBook }?.takeIf { it in 0.05..30.0 }
                 val bestPl = partials.firstNotNullOfOrNull { it.priceToEarnings }?.takeIf { it in 0.1..500.0 }
@@ -854,6 +853,18 @@ class LiveMarketDataRepository(
                 riskSummary = "Ativo consultado ao vivo via ${quote.primarySourceLabel}. Múltiplos fundamentalistas adicionais dependem de balanço/RI ou informe da B3.",
                 isDemoData = false
             )
+        }
+
+        fun buildInvestidor10Url(ticker: String): String {
+            val clean = ticker.trim().uppercase(Locale.ROOT)
+            val inferred = LiveQuoteParsers.inferAssetClassFromTicker(clean)
+            val pathSegment = when (inferred) {
+                AssetClass.FII -> "fiis"
+                AssetClass.FIAGRO -> "fiagros"
+                AssetClass.ETF -> "etfs"
+                else -> "acoes"
+            }
+            return "https://investidor10.com.br/$pathSegment/${clean.lowercase(Locale.ROOT)}/"
         }
     }
 }

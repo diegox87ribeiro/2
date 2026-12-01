@@ -7,7 +7,9 @@
     <string name="cd_open_menu">Abrir menu de módulos</string>
     <string name="cd_brand_logo">Logo INVEST AI</string>
     <string name="dividend_control_title">Controle Mensal de Proventos</string>
-    <string name="dividend_tab_history">Histórico</string>
+    <string name="dividend_tab_history">Monitor</string>
+    <string name="dividend_tab_agenda">Agenda</string>
+    <string name="dividend_tab_radar">Radar</string>
     <string name="dividend_tab_monthly">Mensal</string>
     <string name="dividend_tab_by_asset">Por Ativo</string>
     <string name="dividend_tab_datacom">Datas-Com</string>

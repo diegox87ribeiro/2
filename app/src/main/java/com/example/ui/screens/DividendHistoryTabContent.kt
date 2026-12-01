@@ -23,8 +23,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -35,6 +38,7 @@ import androidx.compose.material.icons.filled.FilterListOff
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Paid
+import androidx.compose.material.icons.filled.Percent
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Schedule
@@ -66,6 +70,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.domain.model.AssetClass
+import com.example.domain.model.DataComGroup
 import com.example.domain.model.DividendDisplayEvent
 import com.example.domain.model.DividendEventType
 import com.example.domain.model.DividendFilterState
@@ -76,12 +82,17 @@ import com.example.domain.model.DividendSortColumn
 import com.example.domain.model.DividendStatus
 import com.example.ui.components.ThreeSeriesDividendChart
 import com.example.ui.components.formatBrl
+import com.example.ui.components.formatPct
+import com.example.ui.theme.AmberGold
 import com.example.ui.theme.CancelledRed
 import com.example.ui.theme.ConfirmedBlue
 import com.example.ui.theme.DarkPremiumBorder
 import com.example.ui.theme.DarkPremiumCard
 import com.example.ui.theme.DarkPremiumCardSecondary
+import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldOnPrimary
+import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.MonoValueStyle
 import com.example.ui.theme.PremiumTextPrimary
 import com.example.ui.theme.PremiumTextSecondary
@@ -89,6 +100,7 @@ import com.example.ui.theme.ProjectedAmber
 import com.example.ui.theme.ReceivedGreen
 import com.example.ui.theme.TechBluePrimary
 import com.example.ui.theme.VioletAccent
+import com.example.ui.viewmodel.DividendExplanationUiState
 import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -108,9 +120,17 @@ internal fun LazyListScope.dividendHistoryTabItems(
     onRequestDeleteEvent: (DividendDisplayEvent) -> Unit,
     onRestoreEvent: (DividendDisplayEvent) -> Unit,
     onInspectDetails: (DividendDisplayEvent) -> Unit,
-    onExportCsvResult: (String) -> Unit
+    onExportCsvResult: (String) -> Unit,
+    showNetValues: Boolean = false,
+    jcpIrrfRatePercent: Double = 15.0,
+    explanationState: DividendExplanationUiState = DividendExplanationUiState.Idle,
+    onToggleShowNet: (Boolean) -> Unit = {},
+    onUpdateJcpIrrfRate: (Double) -> Unit = {},
+    onScanUpcomingPrint: () -> Unit = {},
+    onExplainSummary: () -> Unit = {},
+    onDismissExplanation: () -> Unit = {}
 ) {
-    // 1. Cabeçalho Dark Premium + Botão Atualizar + Ações
+    // 1. Cabeçalho Dark Premium + Bruto/Líquido + IRRF JCP + Ler Print + Explicar (IA)
     item(key = "history_header_card") {
         val context = LocalContext.current
         val csvExporter = rememberLauncherForActivityResult(
@@ -147,13 +167,13 @@ internal fun LazyListScope.dividendHistoryTabItems(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Histórico de Proventos",
+                            text = "Monitor de Dividendos",
                             style = MaterialTheme.typography.titleLarge,
                             color = PremiumTextPrimary,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Acompanhe proventos recebidos, confirmados e projetados sem misturar categorias.",
+                            text = "Recebidos, confirmados e projetados com bruto/líquido (IR JCP) e elegibilidade por Data-Com.",
                             style = MaterialTheme.typography.bodySmall,
                             color = PremiumTextSecondary
                         )
@@ -181,6 +201,76 @@ internal fun LazyListScope.dividendHistoryTabItems(
                         }
                         Spacer(Modifier.width(6.dp))
                         Text("Atualizar")
+                    }
+                }
+
+                // Modo de exibição Bruto / Líquido + Alíquota configurável de IRRF para JCP
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = !showNetValues,
+                        onClick = { onToggleShowNet(false) },
+                        label = { Text("Bruto", style = MaterialTheme.typography.labelSmall) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = TechBluePrimary.copy(alpha = 0.25f),
+                            selectedLabelColor = ConfirmedBlue
+                        ),
+                        modifier = Modifier.testTag("dividend_toggle_gross")
+                    )
+                    FilterChip(
+                        selected = showNetValues,
+                        onClick = { onToggleShowNet(true) },
+                        label = { Text("Líquido (pós-IR)", style = MaterialTheme.typography.labelSmall) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = EmeraldContainer,
+                            selectedLabelColor = EmeraldPrimary
+                        ),
+                        modifier = Modifier.testTag("dividend_toggle_net")
+                    )
+                    Text(
+                        text = "IR JCP:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PremiumTextSecondary,
+                        modifier = Modifier.padding(start = 4.dp)
+                    )
+                    listOf(0.0, 15.0, 20.0).forEach { rate ->
+                        FilterChip(
+                            selected = kotlin.math.abs(jcpIrrfRatePercent - rate) < 0.05,
+                            onClick = { onUpdateJcpIrrfRate(rate) },
+                            label = { Text("${rate.toInt()}%", style = MaterialTheme.typography.labelSmall) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ProjectedAmber.copy(alpha = 0.22f),
+                                selectedLabelColor = ProjectedAmber
+                            ),
+                            modifier = Modifier.testTag("dividend_jcp_irrf_${rate.toInt()}")
+                        )
+                    }
+                }
+
+                // Banner de status de rede / cache offline
+                if (snapshot.lastDataUpdatedAtMillis > 0L) {
+                    val ageHours = (System.currentTimeMillis() - snapshot.lastDataUpdatedAtMillis) / (60L * 60L * 1000L)
+                    val stamp = formatUpdatedTimestamp(snapshot.lastDataUpdatedAtMillis)
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (ageHours >= 12) ProjectedAmber.copy(alpha = 0.14f) else DarkPremiumCardSecondary,
+                        border = BorderStroke(1.dp, if (ageHours >= 12) ProjectedAmber.copy(alpha = 0.45f) else DarkPremiumBorder)
+                    ) {
+                        Text(
+                            text = if (ageHours >= 12) {
+                                "Cache offline • Sem atualização desde $stamp"
+                            } else {
+                                "Atualizado em $stamp • Prioridade: Manual > Brapi > B3 > Yahoo"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (ageHours >= 12) ProjectedAmber else PremiumTextSecondary,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
                     }
                 }
 
@@ -218,6 +308,29 @@ internal fun LazyListScope.dividendHistoryTabItems(
                         Text("Novo Provento")
                     }
                     OutlinedButton(
+                        onClick = onScanUpcomingPrint,
+                        border = BorderStroke(1.dp, ConfirmedBlue.copy(alpha = 0.65f)),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("dividend_history_scan_print_button")
+                    ) {
+                        Icon(Icons.Default.CameraAlt, contentDescription = null, tint = ConfirmedBlue, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Ler Print (IA)", color = ConfirmedBlue)
+                    }
+                    OutlinedButton(
+                        onClick = onExplainSummary,
+                        enabled = explanationState !is DividendExplanationUiState.Loading,
+                        border = BorderStroke(1.dp, VioletAccent.copy(alpha = 0.65f)),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("dividend_history_explain_button")
+                    ) {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = VioletAccent, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Explicar", color = VioletAccent)
+                    }
+                    OutlinedButton(
                         onClick = { csvExporter.launch("invest_ai_historico_proventos.csv") },
                         border = BorderStroke(1.dp, DarkPremiumBorder),
                         modifier = Modifier
@@ -226,7 +339,7 @@ internal fun LazyListScope.dividendHistoryTabItems(
                     ) {
                         Icon(Icons.Default.Download, contentDescription = null, tint = ConfirmedBlue, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Exportar CSV", color = PremiumTextPrimary)
+                        Text("CSV", color = PremiumTextPrimary)
                     }
                     OutlinedButton(
                         onClick = onOpenAuditDialog,
@@ -244,7 +357,16 @@ internal fun LazyListScope.dividendHistoryTabItems(
         }
     }
 
-    // 2. Filtros combináveis (Período, Ativo/Busca, Status, Tipo, Cancelados, Limpar)
+    if (explanationState !is DividendExplanationUiState.Idle) {
+        item(key = "history_ai_explanation") {
+            DividendAiExplanationCard(
+                state = explanationState,
+                onDismiss = onDismissExplanation
+            )
+        }
+    }
+
+    // 2. Filtros combináveis (Período, Classe, Grupo G1–G4, Status, Tipo, Ativo, Só minha carteira, Cancelados)
     item(key = "history_filters_card") {
         DividendHistoryFiltersCard(
             filter = filter,
@@ -299,17 +421,24 @@ internal fun LazyListScope.dividendHistoryTabItems(
         }
     }
 
-    // 4. 6 Indicadores KPI independentes (jamais somam Recebido + Confirmado + Projetado)
+    // 4. 6 Cards KPI do Monitor (Recebido no mês, A receber confirmado, Projetado, Total do ano, YoC, DY preço atual)
     item(key = "history_kpi_grid") {
+        val monthReceivedVal = if (showNetValues) snapshot.receivedThisMonthNetBrl else snapshot.receivedThisMonthGrossBrl
+        val periodReceivedVal = if (showNetValues) snapshot.totalReceivedNetBrl else snapshot.totalReceivedBrl
+        val confirmedVal = if (showNetValues) snapshot.confirmedPendingNetBrl else snapshot.confirmedPendingGrossBrl
+        val projectedVal = if (showNetValues) snapshot.projectedNetBrl else snapshot.projectedGrossBrl
+        val yearTotalVal = if (showNetValues) snapshot.yearTotalNetBrl else snapshot.yearTotalGrossBrl
+        val modeSuffix = if (showNetValues) "líq." else "bruto"
+
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 PremiumKpiCard(
-                    title = "Total Recebido",
-                    value = formatBrl(snapshot.totalReceivedBrl),
-                    subtitle = "${snapshot.receivedPaymentsCount} pago(s) efetivamente",
+                    title = "Recebido no Mês ($modeSuffix)",
+                    value = formatBrl(monthReceivedVal),
+                    subtitle = "Período: ${formatBrl(periodReceivedVal)} (${snapshot.receivedPaymentsCount})",
                     accent = ReceivedGreen,
                     icon = Icons.Default.Paid,
                     modifier = Modifier
@@ -317,9 +446,9 @@ internal fun LazyListScope.dividendHistoryTabItems(
                         .testTag("kpi_total_received")
                 )
                 PremiumKpiCard(
-                    title = "Total Confirmado",
-                    value = formatBrl(snapshot.totalConfirmedBrl),
-                    subtitle = "${snapshot.confirmedPaymentsCount} aguardando pgto",
+                    title = "A Receber Confirmado",
+                    value = formatBrl(confirmedVal),
+                    subtitle = "${snapshot.confirmedPaymentsCount} evento(s) confirmado(s)",
                     accent = ConfirmedBlue,
                     icon = Icons.Default.EventAvailable,
                     modifier = Modifier
@@ -332,8 +461,8 @@ internal fun LazyListScope.dividendHistoryTabItems(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 PremiumKpiCard(
-                    title = "Total Projetado",
-                    value = formatBrl(snapshot.totalProjectedBrl),
+                    title = "Projetado (Estimado)",
+                    value = formatBrl(projectedVal),
                     subtitle = "${snapshot.projectedPaymentsCount} estimativa(s) futura(s)",
                     accent = ProjectedAmber,
                     icon = Icons.Default.Schedule,
@@ -342,16 +471,14 @@ internal fun LazyListScope.dividendHistoryTabItems(
                         .testTag("kpi_total_projected")
                 )
                 PremiumKpiCard(
-                    title = "Média Mensal Rec.",
-                    value = formatBrl(snapshot.monthlyAverageReceivedBrl),
-                    subtitle = snapshot.largestReceivedPayment?.let {
-                        "Maior: ${it.assetTicker} (${formatBrl(it.totalAmount)})"
-                    } ?: "Baseado nos recebidos",
+                    title = "Total do Ano ($modeSuffix)",
+                    value = formatBrl(yearTotalVal),
+                    subtitle = "Média/mês: ${formatBrl(snapshot.monthlyAverageReceivedBrl)}",
                     accent = VioletAccent,
-                    icon = Icons.Default.TrendingUp,
+                    icon = Icons.Default.AccountBalance,
                     modifier = Modifier
                         .weight(1f)
-                        .testTag("kpi_monthly_average")
+                        .testTag("kpi_year_total")
                 )
             }
             Row(
@@ -359,26 +486,74 @@ internal fun LazyListScope.dividendHistoryTabItems(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 PremiumKpiCard(
-                    title = "Pagamentos Recebidos",
-                    value = "${snapshot.receivedPaymentsCount}",
-                    subtitle = "No período e filtros ativos",
+                    title = "Yield on Cost (YoC)",
+                    value = formatPct(snapshot.yieldOnCostPercent, false),
+                    subtitle = "Proventos 12m ÷ custo médio",
                     accent = ReceivedGreen,
-                    icon = Icons.Default.CheckCircle,
+                    icon = Icons.Default.TrendingUp,
                     modifier = Modifier
                         .weight(1f)
-                        .testTag("kpi_received_count")
+                        .testTag("kpi_yield_on_cost")
                 )
-                val nextPay = snapshot.nextExpectedPayment
                 PremiumKpiCard(
-                    title = "Próximo Pagamento",
-                    value = nextPay?.let { "${it.assetTicker} • ${formatBrl(it.totalAmount)}" } ?: "—",
-                    subtitle = nextPay?.let { "${it.paymentDate} (${it.status.label})" } ?: "Sem evento futuro",
-                    accent = if (nextPay?.status == DividendStatus.CONFIRMED) ConfirmedBlue else ProjectedAmber,
-                    icon = Icons.Default.CalendarMonth,
+                    title = "DY Preço Atual",
+                    value = formatPct(snapshot.dyOnCurrentPricePercent, false),
+                    subtitle = "Proventos 12m ÷ cotação atual",
+                    accent = ElectricCyan,
+                    icon = Icons.Default.Percent,
                     modifier = Modifier
                         .weight(1f)
-                        .testTag("kpi_next_payment")
+                        .testTag("kpi_dy_current_price")
                 )
+            }
+
+            // Comparativo Projetado × Recebido + Sinalização de divergências (syncDivergenceNote)
+            if (snapshot.divergencesCount > 0 || snapshot.totalProjectedBrl > 0.0) {
+                val delta = snapshot.projectedVsReceivedDeltaBrl
+                val deltaColor = when {
+                    snapshot.divergencesCount > 0 -> ProjectedAmber
+                    delta >= 0.0 -> ReceivedGreen
+                    else -> CancelledRed
+                }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = DarkPremiumCardSecondary,
+                    border = BorderStroke(1.dp, deltaColor.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("dividend_projected_vs_received_card")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (snapshot.divergencesCount > 0) Icons.Default.WarningAmber else Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = deltaColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            val sign = if (delta >= 0) "+" else ""
+                            Text(
+                                text = "Projetado × Recebido: $sign${formatBrl(delta)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = PremiumTextPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (snapshot.divergencesCount > 0) {
+                                    "${snapshot.divergencesCount} evento(s) com divergência sinalizada (syncDivergenceNote)."
+                                } else {
+                                    "Sem divergências críticas entre valores projetados e efetivamente recebidos."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = deltaColor
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -476,6 +651,7 @@ internal fun LazyListScope.dividendHistoryTabItems(
         ) { event ->
             DividendHistoryEventCard(
                 event = event,
+                showNetValues = showNetValues,
                 onEdit = { onEditEvent(event) },
                 onTransitionStatus = { target -> onTransitionStatus(event, target) },
                 onRequestDelete = { onRequestDeleteEvent(event) },
@@ -641,6 +817,60 @@ private fun DividendHistoryFiltersCard(
                 }
             }
 
+            // Classe de ativo (Ação, FII, Fiagro, ETF)
+            Text("Classe do Ativo", style = MaterialTheme.typography.labelSmall, color = PremiumTextSecondary)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                FilterChip(
+                    selected = filter.selectedAssetClass == null,
+                    onClick = { onFilterChange(filter.copy(selectedAssetClass = null)) },
+                    label = { Text("Todas", style = MaterialTheme.typography.labelSmall) }
+                )
+                listOf(AssetClass.ACOES_BR, AssetClass.FII, AssetClass.FIAGRO, AssetClass.ETF).forEach { cls ->
+                    FilterChip(
+                        selected = filter.selectedAssetClass == cls,
+                        onClick = {
+                            onFilterChange(filter.copy(selectedAssetClass = if (filter.selectedAssetClass == cls) null else cls))
+                        },
+                        label = { Text(cls.shortLabel, style = MaterialTheme.typography.labelSmall) },
+                        modifier = Modifier.testTag("dividend_class_filter_${cls.name}")
+                    )
+                }
+            }
+
+            // Grupo Data-Com (G1–G4 — somente ativos mensais)
+            Text("Grupo Data-Com (G1–G4)", style = MaterialTheme.typography.labelSmall, color = PremiumTextSecondary)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                FilterChip(
+                    selected = filter.selectedGroup == null,
+                    onClick = { onFilterChange(filter.copy(selectedGroup = null)) },
+                    label = { Text("Todos grupos", style = MaterialTheme.typography.labelSmall) }
+                )
+                DataComGroup.entries.forEach { grp ->
+                    FilterChip(
+                        selected = filter.selectedGroup == grp,
+                        onClick = {
+                            onFilterChange(filter.copy(selectedGroup = if (filter.selectedGroup == grp) null else grp))
+                        },
+                        label = { Text(grp.code, style = MaterialTheme.typography.labelSmall) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = EmeraldContainer,
+                            selectedLabelColor = EmeraldPrimary
+                        ),
+                        modifier = Modifier.testTag("dividend_group_filter_${grp.code}")
+                    )
+                }
+            }
+
             // Ativo (Ticker)
             if (availableTickers.isNotEmpty()) {
                 Text("Ativo", style = MaterialTheme.typography.labelSmall, color = PremiumTextSecondary)
@@ -666,6 +896,23 @@ private fun DividendHistoryFiltersCard(
                         )
                     }
                 }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Só minha carteira",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PremiumTextPrimary
+                )
+                Switch(
+                    checked = filter.onlyMyPortfolio,
+                    onCheckedChange = { onFilterChange(filter.copy(onlyMyPortfolio = it)) },
+                    modifier = Modifier.testTag("dividend_only_my_portfolio_switch")
+                )
             }
 
             Row(
@@ -745,6 +992,7 @@ private fun PremiumKpiCard(
 @Composable
 private fun DividendHistoryEventCard(
     event: DividendDisplayEvent,
+    showNetValues: Boolean,
     onEdit: () -> Unit,
     onTransitionStatus: (DividendStatus) -> Unit,
     onRequestDelete: () -> Unit,
@@ -752,6 +1000,9 @@ private fun DividendHistoryEventCard(
     onInspectDetails: () -> Unit
 ) {
     val accent = statusColor(event.status)
+    val primaryTotal = if (showNetValues) event.netTotalBrl else event.grossTotalBrl
+    val updatedStr = formatUpdatedTimestamp(event.sourceUpdatedAtMillis)
+
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = DarkPremiumCard,
@@ -768,9 +1019,9 @@ private fun DividendHistoryEventCard(
                 verticalAlignment = Alignment.Top
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
                             text = event.assetTicker,
@@ -791,6 +1042,35 @@ private fun DividendHistoryEventCard(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                             )
                         }
+                        if (event.estimated || event.status == DividendStatus.PROJECTED) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = ProjectedAmber.copy(alpha = 0.18f),
+                                border = BorderStroke(1.dp, ProjectedAmber.copy(alpha = 0.5f))
+                            ) {
+                                Text(
+                                    text = "Estimado",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ProjectedAmber,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        event.dataComGroup?.let { grp ->
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = EmeraldContainer
+                            ) {
+                                Text(
+                                    text = grp.code,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = EmeraldPrimary,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
                         if (!event.isAssetInPortfolio) {
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
@@ -806,20 +1086,37 @@ private fun DividendHistoryEventCard(
                         }
                     }
                     Text(
-                        text = "${event.eventType.label} • ${event.source}",
+                        text = buildString {
+                            append(event.eventType.label)
+                            append(" • ")
+                            append(event.source)
+                            if (updatedStr.isNotBlank()) append(" • Atualizado $updatedStr")
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = PremiumTextSecondary,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        text = formatBrl(event.totalAmount),
+                        text = formatBrl(primaryTotal),
                         style = MonoValueStyle.copy(fontWeight = FontWeight.Bold),
                         color = accent
                     )
+                    if (event.eventType == DividendEventType.JCP && event.irrfRatePercent > 0.0) {
+                        val altLabel = if (showNetValues) {
+                            "Bruto ${formatBrl(event.grossTotalBrl)} • IR ${"%.0f".format(event.irrfRatePercent)}%"
+                        } else {
+                            "Líq. ${formatBrl(event.netTotalBrl)} (IR ${"%.0f".format(event.irrfRatePercent)}%)"
+                        }
+                        Text(
+                            text = altLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ProjectedAmber
+                        )
+                    }
                     Text(
                         text = "Pgto ${event.paymentDate}",
                         style = MaterialTheme.typography.labelSmall,
@@ -828,22 +1125,30 @@ private fun DividendHistoryEventCard(
                 }
             }
 
-            // Linha de dados detalhados (Data-Com, Valor/Cota, Quantidade)
+            // Datas-chave (Data-Com, Data-Ex) + Quantidade elegível × Valor/Cota + Yield do evento
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "Data-Com: ${event.exDate.ifBlank { "—" }}",
+                    text = "Com: ${event.dataComDate.ifBlank { event.exDate.ifBlank { "—" } }} • Ex: ${event.exDate.ifBlank { "—" }}",
                     style = MaterialTheme.typography.labelSmall,
                     color = PremiumTextSecondary
                 )
-                Text(
-                    text = "${String.format(Locale("pt", "BR"), "%.2f", event.quantityReference)} unid. × ${formatBrl(event.unitAmount)}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = PremiumTextSecondary
-                )
+                if (event.eventYieldPercent > 0.0) {
+                    Text(
+                        text = "Yield ${formatPct(event.eventYieldPercent, false)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AmberGold,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
+            Text(
+                text = "Elegível: ${String.format(Locale("pt", "BR"), "%.2f", event.quantityReference)} unid. × ${formatBrl(event.unitAmount)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = PremiumTextSecondary
+            )
 
             if (event.syncDivergenceNote.isNotBlank()) {
                 Surface(

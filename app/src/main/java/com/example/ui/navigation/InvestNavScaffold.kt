@@ -676,6 +676,8 @@ private fun MainScaffoldBody(
                     composable(InvestRoutes.ROUTE_RENDA_FIXA) { AssetClassExplorerScreen(AssetClass.RENDA_FIXA, state.marketAssets) }
                     composable(InvestRoutes.ROUTE_CRIPTO) { CryptoScreen(state, viewModel::updateCryptoAllocations, viewModel::resetCryptoWallet) }
                     composable(InvestRoutes.ROUTE_CALENDARIO) {
+                        val upcomingDividendRecognitionState by viewModel.upcomingDividendRecognitionState.collectAsStateWithLifecycle()
+                        val dividendExplanationState by viewModel.dividendExplanationState.collectAsStateWithLifecycle()
                         DividendCalendarScreen(
                             state = state,
                             onOpenDataComGroup = { grp ->
@@ -707,7 +709,16 @@ private fun MainScaffoldBody(
                             onRenameDividendTicker = viewModel::renameDividendTicker,
                             onRefreshDividendsNow = viewModel::refreshDividendsNow,
                             onRestoreAuditEntry = viewModel::restoreFromAuditLog,
-                            onNotify = viewModel::notifyMessage
+                            onNotify = viewModel::notifyMessage,
+                            upcomingDividendRecognitionState = upcomingDividendRecognitionState,
+                            dividendExplanationState = dividendExplanationState,
+                            onUpdateJcpIrrfRate = viewModel::updateJcpIrrfRatePercent,
+                            onGenerateRadarProjections = viewModel::generateAndSaveRadarProjections,
+                            onScanUpcomingDividendsPrint = viewModel::recognizeUpcomingDividendsScreenshot,
+                            onCommitUpcomingDividends = viewModel::commitRecognizedUpcomingDividends,
+                            onDismissUpcomingDividends = viewModel::dismissUpcomingDividendRecognition,
+                            onExplainDividends = viewModel::explainDividendSnapshot,
+                            onDismissDividendExplanation = viewModel::clearDividendExplanation
                         )
                     }
                     composable(

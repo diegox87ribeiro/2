@@ -2151,6 +2151,307 @@ class InvestAiCoreTests {
         assertEquals(1, pages.size)
         assertTrue(pages.first().contains("NOTA DE NEGOCIACAO 1656"))
     }
+
+    @Test
+    fun `eligible quantity at Data-Com close excludes buys made after Data-Com and subtracts earlier sells`() {
+        val ops = listOf(
+            com.example.data.local.PortfolioOperationEntity(
+                id = 1L,
+                portfolioType = PortfolioType.REAL.name,
+                ticker = "HGLG11",
+                operationType = OperationType.COMPRA.name,
+                quantity = 50.0,
+                unitPrice = 155.0,
+                totalValue = 7750.0,
+                dateIso = "2026-10-10",
+                notes = "Compra 1"
+            ),
+            com.example.data.local.PortfolioOperationEntity(
+                id = 2L,
+                portfolioType = PortfolioType.REAL.name,
+                ticker = "HGLG11",
+                operationType = OperationType.COMPRA.name,
+                quantity = 20.0,
+                unitPrice = 156.0,
+                totalValue = 3120.0,
+                dateIso = "2026-10-30", // Exatamente no dia da Data-Com -> ELEGÍVEL
+                notes = "Compra no dia Data-Com"
+            ),
+            com.example.data.local.PortfolioOperationEntity(
+                id = 3L,
+                portfolioType = PortfolioType.REAL.name,
+                ticker = "HGLG11",
+                operationType = OperationType.VENDA.name,
+                quantity = 10.0,
+                unitPrice = 158.0,
+                totalValue = 1580.0,
+                dateIso = "2026-10-20", // Venda antes da Data-Com -> subtrai
+                notes = "Venda parcial"
+            ),
+            com.example.data.local.PortfolioOperationEntity(
+                id = 4L,
+                portfolioType = PortfolioType.REAL.name,
+                ticker = "HGLG11",
+                operationType = OperationType.COMPRA.name,
+                quantity = 100.0,
+                unitPrice = 154.0,
+                totalValue = 15400.0,
+                dateIso = "2026-11-03", // Compra APÓS Data-Com (na Data-Ex) -> só conta no próximo evento
+                notes = "Compra após Data-Com"
+            )
+        )
+
+        val eligibleOct = com.example.domain.model.DividendAnalyticsEngine.computeEligibleQuantityAtDataCom(
+            ticker = "HGLG11",
+            dataComDateRaw = "30/10/2026",
+            operations = ops,
+            fallbackPositionQuantity = 160.0
+        )
+        assertEquals(60.0, eligibleOct, 0.0001)
+
+        // Próximo evento (Data-Com 30/11/2026) já inclui a compra de 03/11
+        val eligibleNov = com.example.domain.model.DividendAnalyticsEngine.computeEligibleQuantityAtDataCom(
+            ticker = "HGLG11",
+            dataComDateRaw = "2026-11-30",
+            operations = ops,
+            fallbackPositionQuantity = 160.0
+        )
+        assertEquals(160.0, eligibleNov, 0.0001)
+    }
+
+    @Test
+    fun `gross and net cents calculation applies configurable JCP IRRF with BigDecimal and exempts dividends and FIIs`() {
+        val jcp15 = com.example.domain.model.DividendAnalyticsEngine.computeGrossAndNetCents(
+            eventType = com.example.domain.model.DividendEventType.JCP,
+            unitAmount = 1.00,
+            quantity = 100.0,
+            jcpIrrfRatePercent = 15.0
+        )
+        assertEquals(10000L, jcp15.grossCents)
+        assertEquals(1500L, jcp15.irrfCents)
+        assertEquals(8500L, jcp15.netCents)
+        assertEquals(85.0, jcp15.netBrl, 0.001)
+
+        val jcp20 = com.example.domain.model.DividendAnalyticsEngine.computeGrossAndNetCents(
+            eventType = com.example.domain.model.DividendEventType.JCP,
+            unitAmount = 0.50,
+            quantity = 200.0,
+            jcpIrrfRatePercent = 20.0
+        )
+        assertEquals(10000L, jcp20.grossCents)
+        assertEquals(2000L, jcp20.irrfCents)
+        assertEquals(8000L, jcp20.netCents)
+
+        val fiiExempt = com.example.domain.model.DividendAnalyticsEngine.computeGrossAndNetCents(
+            eventType = com.example.domain.model.DividendEventType.RENDIMENTO_FII,
+            unitAmount = 1.10,
+            quantity = 100.0,
+            jcpIrrfRatePercent = 15.0
+        )
+        assertEquals(11000L, fiiExempt.grossCents)
+        assertEquals(0L, fiiExempt.irrfCents)
+        assertEquals(11000L, fiiExempt.netCents)
+    }
+
+    @Test
+    fun `B3CalendarUtils adjusts Data-Ex and payment dates across weekends and holidays in America Sao Paulo`() {
+        // Data-Com sexta 30/10/2026 -> 31/10 (sáb), 01/11 (dom), 02/11 (Finados) -> Data-Ex terça 03/11/2026
+        val comOct30 = com.example.domain.model.B3CalendarUtils.calendarSaoPaulo(2026, java.util.Calendar.OCTOBER, 30)
+        val exNov = com.example.domain.model.B3CalendarUtils.nextB3BusinessDayAfter(comOct30)
+        assertEquals("2026-11-03", com.example.domain.model.B3CalendarUtils.formatIso(exNov))
+
+        // Pagamento caindo no domingo 15/11/2026 -> avança para segunda 16/11/2026
+        val paySun = com.example.domain.model.B3CalendarUtils.calendarSaoPaulo(2026, java.util.Calendar.NOVEMBER, 15)
+        val adjustedPay = com.example.domain.model.B3CalendarUtils.adjustToNextOrSameB3BusinessDay(paySun)
+        assertEquals("2026-11-16", com.example.domain.model.B3CalendarUtils.formatIso(adjustedPay))
+
+        // Janela de rotação calcula comprar até, vender a partir de, yield do evento e dias até pagamento
+        val refMillis = com.example.domain.model.B3CalendarUtils.calendarSaoPaulo(2026, java.util.Calendar.OCTOBER, 27).timeInMillis
+        val window = com.example.domain.model.DividendAnalyticsEngine.computeRotationWindow(
+            dataComDateRaw = "2026-10-30",
+            exDateRaw = "",
+            paymentDateRaw = "2026-11-16",
+            unitAmount = 1.50,
+            currentPriceBrl = 150.0,
+            referenceMillis = refMillis
+        )
+        assertEquals("2026-10-30", window.buyUntilDateIso)
+        assertEquals("2026-11-03", window.sellFromDateIso)
+        assertEquals(1.0, window.eventYieldPercent, 0.001)
+        assertEquals(3, window.daysUntilDataCom)
+        assertEquals(20, window.daysUntilPayment)
+    }
+
+    @Test
+    fun `statistical projection radar infers monthly and quarterly profiles, median, confidence, G1-G4 rule, and avoids duplicating confirmed cycles`() {
+        val refCal = com.example.domain.model.B3CalendarUtils.calendarSaoPaulo(2026, java.util.Calendar.NOVEMBER, 20)
+        val hglgPos = PortfolioItemView(
+            id = 1L,
+            portfolioType = PortfolioType.REAL,
+            ticker = "HGLG11",
+            name = "Pátria Logística",
+            assetClass = AssetClass.FII,
+            quantity = 100.0,
+            averagePrice = 155.0,
+            currentPrice = 160.0,
+            sector = "Logística",
+            dataComDay = 30,
+            dataSourceLabel = "Manual",
+            isDemo = false,
+            hasMarketPrice = true,
+            isCyclical = true
+        )
+        val bbasPos = PortfolioItemView(
+            id = 2L,
+            portfolioType = PortfolioType.REAL,
+            ticker = "BBAS3",
+            name = "Banco do Brasil",
+            assetClass = AssetClass.ACOES_BR,
+            quantity = 200.0,
+            averagePrice = 25.0,
+            currentPrice = 28.0,
+            sector = "Bancos",
+            dataComDay = null,
+            dataSourceLabel = "Manual",
+            isDemo = false,
+            hasMarketPrice = true,
+            isCyclical = false
+        )
+
+        // 12 meses de histórico mensal consistente para HGLG11 (Nov/2025..Out/2026) + evento real CONFIRMADO em Dez/2026
+        val events = mutableListOf<com.example.data.local.DividendEventEntity>()
+        var idSeq = 1L
+        for (offset in 0 until 12) {
+            val cal = com.example.domain.model.B3CalendarUtils.calendarSaoPaulo(2025, java.util.Calendar.NOVEMBER, 14)
+            cal.add(java.util.Calendar.MONTH, offset)
+            val comCal = (cal.clone() as java.util.Calendar).apply { add(java.util.Calendar.DAY_OF_YEAR, -14) }
+            val unit = if (offset == 11) 1.20 else 1.10
+            events.add(
+                com.example.data.local.DividendEventEntity(
+                    id = idSeq++,
+                    assetTicker = "HGLG11",
+                    eventType = com.example.domain.model.DividendEventType.RENDIMENTO_FII.name,
+                    status = com.example.domain.model.DividendStatus.RECEIVED.name,
+                    exDate = com.example.domain.model.B3CalendarUtils.formatBr(comCal),
+                    paymentDate = com.example.domain.model.B3CalendarUtils.formatBr(cal),
+                    dataComDateIso = com.example.domain.model.B3CalendarUtils.formatIso(comCal),
+                    paymentDateIso = com.example.domain.model.B3CalendarUtils.formatIso(cal),
+                    unitAmount = unit,
+                    quantityReference = 100.0,
+                    totalAmount = unit * 100.0,
+                    source = "Manual"
+                )
+            )
+        }
+        // Evento real já CONFIRMADO em Dez/2026 -> Radar NÃO pode duplicar esse ciclo!
+        events.add(
+            com.example.data.local.DividendEventEntity(
+                id = idSeq++,
+                assetTicker = "HGLG11",
+                eventType = com.example.domain.model.DividendEventType.RENDIMENTO_FII.name,
+                status = com.example.domain.model.DividendStatus.CONFIRMED.name,
+                exDate = "01/12/2026",
+                paymentDate = "14/12/2026",
+                dataComDateIso = "2026-11-30",
+                paymentDateIso = "2026-12-14",
+                unitAmount = 1.15,
+                quantityReference = 100.0,
+                totalAmount = 115.0,
+                source = "Brapi"
+            )
+        )
+
+        // 15 meses de histórico trimestral para BBAS3 (não-mensal -> grupo deve ser null!)
+        listOf(
+            "2025-08-20" to 0.45,
+            "2025-11-20" to 0.50,
+            "2026-02-20" to 0.48,
+            "2026-05-20" to 0.52,
+            "2026-08-20" to 0.49
+        ).forEach { (payIso, unit) ->
+            val payCal = com.example.domain.model.B3CalendarUtils.parseFlexibleDateToCalendar(payIso)!!
+            val comCal = (payCal.clone() as java.util.Calendar).apply { add(java.util.Calendar.DAY_OF_YEAR, -10) }
+            events.add(
+                com.example.data.local.DividendEventEntity(
+                    id = idSeq++,
+                    assetTicker = "BBAS3",
+                    eventType = com.example.domain.model.DividendEventType.JCP.name,
+                    status = com.example.domain.model.DividendStatus.RECEIVED.name,
+                    exDate = com.example.domain.model.B3CalendarUtils.formatBr(comCal),
+                    paymentDate = com.example.domain.model.B3CalendarUtils.formatBr(payCal),
+                    dataComDateIso = com.example.domain.model.B3CalendarUtils.formatIso(comCal),
+                    paymentDateIso = payIso,
+                    unitAmount = unit,
+                    quantityReference = 200.0,
+                    totalAmount = unit * 200.0,
+                    source = "Manual"
+                )
+            )
+        }
+
+        val profiles = com.example.domain.model.DividendProjectionRadar.analyzeAndGenerateProjections(
+            events = events,
+            realPositions = listOf(hglgPos, bbasPos),
+            operations = emptyList(),
+            jcpIrrfRatePercent = 15.0,
+            referenceMillis = refCal.timeInMillis,
+            horizonMonths = 3
+        )
+
+        val hglgProfile = profiles.first { it.ticker == "HGLG11" }
+        assertEquals(com.example.domain.model.DividendFrequency.MENSAL, hglgProfile.frequency)
+        assertEquals(1.10, hglgProfile.expectedUnitAmountBrl, 0.001)
+        assertEquals(com.example.domain.model.ProjectionConfidence.ALTA, hglgProfile.confidence)
+        org.junit.Assert.assertNotNull(hglgProfile.dataComGroup)
+        // Ciclo 2026-12 já tem evento CONFIRMADO, então não foi duplicado nas projeções
+        assertTrue(hglgProfile.nextProjectedEvents.none { it.cycleKey == "HGLG11|2026-12" })
+        assertTrue(hglgProfile.nextProjectedEvents.isNotEmpty())
+
+        val bbasProfile = profiles.first { it.ticker == "BBAS3" }
+        assertEquals(com.example.domain.model.DividendFrequency.TRIMESTRAL, bbasProfile.frequency)
+        assertEquals(null, bbasProfile.dataComGroup) // NÃO-MENSAL nunca recebe grupo G1–G4
+        assertEquals(0.49, bbasProfile.expectedUnitAmountBrl, 0.001)
+        assertTrue(bbasProfile.nextProjectedEvents.all { it.amounts.irrfCents > 0L })
+    }
+
+    @Test
+    fun `PAYMENT_DAY alert evaluator and ProfitChartEndpointValidator work safely`() {
+        // Alerta de dia de pagamento (D-0 e D-1)
+        val refPay = com.example.domain.model.B3CalendarUtils.calendarSaoPaulo(2026, java.util.Calendar.DECEMBER, 14)
+        val confirmedEvent = com.example.data.local.DividendEventEntity(
+            id = 500L,
+            assetTicker = "MXRF11",
+            eventType = com.example.domain.model.DividendEventType.RENDIMENTO_FII.name,
+            status = com.example.domain.model.DividendStatus.CONFIRMED.name,
+            exDate = "01/12/2026",
+            paymentDate = "14/12/2026",
+            dataComDateIso = "2026-11-30",
+            exDateIso = "2026-12-01",
+            paymentDateIso = "2026-12-14",
+            unitAmount = 0.10,
+            quantityReference = 500.0,
+            totalAmount = 50.0
+        )
+        val payAlerts = com.example.domain.model.DividendDateAlertEvaluator.findUpcomingAlerts(
+            realPositions = emptyList(),
+            marketAssets = emptyList(),
+            liveQuotesByTicker = emptyMap(),
+            leadDays = 3,
+            notifyDataCom = false,
+            notifyDataEx = false,
+            notifyPaymentDay = true,
+            persistedEvents = listOf(confirmedEvent),
+            referenceDateMillis = refPay.timeInMillis
+        )
+        assertEquals(1, payAlerts.size)
+        assertEquals(com.example.domain.model.DividendDateEventType.PAYMENT_DAY, payAlerts.first().eventType)
+        assertEquals(0, payAlerts.first().daysUntil)
+
+        // Validador de segurança do ProfitChart: permite HTTPS público e HTTP privado LAN, bloqueia HTTP público
+        assertTrue(com.example.data.repository.ProfitChartEndpointValidator.validateUrl("https://api.exemplo.com/profit").isSuccess)
+        assertTrue(com.example.data.repository.ProfitChartEndpointValidator.validateUrl("http://192.168.1.50:8080/profit").isSuccess)
+        assertFalse(com.example.data.repository.ProfitChartEndpointValidator.validateUrl("http://public-server.example.com/profit").isSuccess)
+    }
 }
 
 

@@ -43,6 +43,7 @@ import com.example.domain.model.DividendDateAlertEvaluator
 import com.example.domain.model.DividendDateEventType
 import com.example.domain.model.DividendDisplayEvent
 import com.example.domain.model.DividendEventType
+import com.example.domain.model.DividendHistorySnapshot
 import com.example.domain.model.DividendMonitorCalculator
 import com.example.domain.model.DividendStatus
 import com.example.domain.model.HhiRiskReport
@@ -129,6 +130,20 @@ data class SmartAlertsUiState(
     val isCheckingSmartAlerts: Boolean = false
 )
 
+sealed interface UpcomingDividendRecognitionUiState {
+    data object Idle : UpcomingDividendRecognitionUiState
+    data object Loading : UpcomingDividendRecognitionUiState
+    data class Review(val result: com.example.data.repository.UpcomingDividendRecognitionResult) : UpcomingDividendRecognitionUiState
+    data class Error(val message: String) : UpcomingDividendRecognitionUiState
+}
+
+sealed interface DividendExplanationUiState {
+    data object Idle : DividendExplanationUiState
+    data object Loading : DividendExplanationUiState
+    data class Ready(val text: String) : DividendExplanationUiState
+    data class Error(val message: String) : DividendExplanationUiState
+}
+
 class InvestViewModel(application: Application) : AndroidViewModel(application) {
 
     private val db = InvestDatabase.getInstance(application)
@@ -137,6 +152,8 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
     private val liveMarketRepository = LiveMarketDataRepository()
     private val profitConnector = ProfitChartConnector(application)
     private val orderScreenshotRecognizer = OrderScreenshotRecognizer(application)
+    private val upcomingDividendRecognizer = com.example.data.repository.UpcomingDividendScreenshotRecognizer(application)
+    private val dividendAiRepository = com.example.data.repository.FirebaseAiRepository()
     private val supabaseAdapter = SupabaseFutureAdapter()
     private val githubAdapter = GitHubFutureAdapter()
 
@@ -161,6 +178,12 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _orderScreenshotState = MutableStateFlow<OrderScreenshotRecognitionState>(OrderScreenshotRecognitionState.Idle)
     val orderScreenshotState: StateFlow<OrderScreenshotRecognitionState> = _orderScreenshotState.asStateFlow()
+
+    private val _upcomingDividendRecognitionState = MutableStateFlow<UpcomingDividendRecognitionUiState>(UpcomingDividendRecognitionUiState.Idle)
+    val upcomingDividendRecognitionState: StateFlow<UpcomingDividendRecognitionUiState> = _upcomingDividendRecognitionState.asStateFlow()
+
+    private val _dividendExplanationState = MutableStateFlow<DividendExplanationUiState>(DividendExplanationUiState.Idle)
+    val dividendExplanationState: StateFlow<DividendExplanationUiState> = _dividendExplanationState.asStateFlow()
 
     private val _statusBannerMessage = MutableStateFlow<String?>(null)
     val statusBannerMessage: StateFlow<String?> = _statusBannerMessage.asStateFlow()
@@ -346,7 +369,7 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             combine(
                 repository.preferencesFlow.map {
-                    it.dividendAlertsEnabled && (it.dividendAlertDataCom || it.dividendAlertDataEx)
+                    it.dividendAlertsEnabled && (it.dividendAlertDataCom || it.dividendAlertDataEx || it.dividendAlertPaymentDay)
                 },
                 repository.positionsFlow.map { list ->
                     list.any { it.portfolioType == PortfolioType.REAL && it.quantity > 0.0 }
@@ -1123,7 +1146,8 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
         enabled: Boolean,
         leadDays: Int,
         notifyDataCom: Boolean,
-        notifyDataEx: Boolean
+        notifyDataEx: Boolean,
+        notifyPaymentDay: Boolean = true
     ) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
@@ -1131,17 +1155,28 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
                     enabled = enabled,
                     leadDays = leadDays,
                     notifyDataCom = notifyDataCom,
-                    notifyDataEx = notifyDataEx
+                    notifyDataEx = notifyDataEx,
+                    notifyPaymentDay = notifyPaymentDay
                 )
             }
-            val shouldRun = enabled && (notifyDataCom || notifyDataEx) && dashboardState.value.realPositions.isNotEmpty()
+            val shouldRun = enabled && (notifyDataCom || notifyDataEx || notifyPaymentDay) && dashboardState.value.realPositions.isNotEmpty()
             DividendDateAlertWorkScheduler.syncSchedule(getApplication(), shouldRun)
             if (shouldRun) {
                 DividendDateAlertWorkScheduler.triggerImmediateCheck(getApplication())
-                _statusBannerMessage.value = "Alertas locais de Data-Com/Data-Ex ativados ($leadDays dia(s) antes)."
+                _statusBannerMessage.value = "Alertas locais de dividendos ativados (D-$leadDays, D-1, Data-Com e Pagamento)."
             } else if (!enabled) {
-                _statusBannerMessage.value = "Alertas locais de Data-Com/Data-Ex desativados."
+                _statusBannerMessage.value = "Alertas locais de dividendos desativados."
             }
+        }
+    }
+
+    fun updateJcpIrrfRatePercent(ratePercent: Double) {
+        viewModelScope.launch {
+            val safe = ratePercent.coerceIn(0.0, 35.0)
+            withContext(Dispatchers.IO) {
+                repository.setJcpIrrfRatePercent(safe)
+            }
+            _statusBannerMessage.value = "Alíquota de IRRF sobre JCP atualizada para ${"%.1f".format(safe)}%."
         }
     }
 
@@ -1150,24 +1185,28 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
             val current = dashboardState.value
             val prefs = current.preferences
             if (current.realPositions.isEmpty()) {
-                _statusBannerMessage.value = "Adicione ou importe ativos na Carteira Real para monitorar Data-Com e Data-Ex."
+                _statusBannerMessage.value = "Adicione ou importe ativos na Carteira Real para monitorar Data-Com, Data-Ex e Pagamento."
                 return@launch
             }
             val upcoming = DividendDateAlertEvaluator.findUpcomingAlerts(
                 realPositions = current.realPositions,
                 marketAssets = current.marketAssets,
                 liveQuotesByTicker = current.liveQuotesByTicker,
+                persistedEvents = current.dividendEvents,
                 leadDays = prefs.dividendAlertLeadDays,
                 notifyDataCom = prefs.dividendAlertDataCom,
-                notifyDataEx = prefs.dividendAlertDataEx
+                notifyDataEx = prefs.dividendAlertDataEx,
+                notifyPaymentDay = prefs.dividendAlertPaymentDay
             )
             if (upcoming.isEmpty()) {
                 val nextEvent = DividendDateAlertEvaluator.findNextEventsForPortfolio(
                     realPositions = current.realPositions,
                     marketAssets = current.marketAssets,
                     liveQuotesByTicker = current.liveQuotesByTicker,
+                    persistedEvents = current.dividendEvents,
                     notifyDataCom = prefs.dividendAlertDataCom,
-                    notifyDataEx = prefs.dividendAlertDataEx
+                    notifyDataEx = prefs.dividendAlertDataEx,
+                    notifyPaymentDay = prefs.dividendAlertPaymentDay
                 ).firstOrNull()
                 _statusBannerMessage.value = if (nextEvent != null) {
                     "Nenhum evento nos próximos ${prefs.dividendAlertLeadDays} dia(s). Próximo: ${nextEvent.ticker} (${nextEvent.eventType.label} em ${nextEvent.eventDateFormatted}, em ${nextEvent.daysUntil} dias)."
@@ -1178,7 +1217,7 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             if (!DividendDateNotificationHelper.hasNotificationPermission(getApplication())) {
-                _statusBannerMessage.value = "Permita notificações nas configurações do Android para receber os alertas de Data-Com/Data-Ex."
+                _statusBannerMessage.value = "Permita notificações nas configurações do Android para receber os alertas de dividendos."
                 return@launch
             }
 
@@ -1194,7 +1233,7 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
                 withContext(Dispatchers.IO) {
                     repository.recordSentDividendAlertKeys(deliveredKeys)
                 }
-                _statusBannerMessage.value = "${deliveredKeys.size} notificação(ões) de Data-Com/Data-Ex enviada(s)!"
+                _statusBannerMessage.value = "${deliveredKeys.size} notificação(ões) de dividendos enviada(s)!"
             } else {
                 _statusBannerMessage.value = "Não foi possível entregar as notificações locais no dispositivo."
             }
@@ -1209,8 +1248,10 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
                 realPositions = current.realPositions,
                 marketAssets = current.marketAssets,
                 liveQuotesByTicker = current.liveQuotesByTicker,
-                notifyDataCom = prefs.dividendAlertDataCom || !prefs.dividendAlertDataEx,
-                notifyDataEx = prefs.dividendAlertDataEx
+                persistedEvents = current.dividendEvents,
+                notifyDataCom = prefs.dividendAlertDataCom || (!prefs.dividendAlertDataEx && !prefs.dividendAlertPaymentDay),
+                notifyDataEx = prefs.dividendAlertDataEx,
+                notifyPaymentDay = prefs.dividendAlertPaymentDay
             ).firstOrNull()
 
             if (nextEvent == null) {
@@ -1686,6 +1727,7 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         viewModelScope.launch {
             runCatching {
+                val irrf = dashboardState.value.preferences.jcpIrrfRatePercent
                 withContext(Dispatchers.IO) {
                     repository.saveDividendEvent(
                         id = id,
@@ -1699,7 +1741,8 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
                         totalAmount = totalAmount,
                         source = source,
                         notes = notes,
-                        isRecurring = isRecurring
+                        isRecurring = isRecurring,
+                        jcpIrrfRatePercent = irrf
                     )
                 }
             }.onSuccess {
@@ -1711,6 +1754,124 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
                 _statusBannerMessage.value = "Erro ao salvar provento: ${err.localizedMessage ?: "falha local"}"
             }
         }
+    }
+
+    fun generateAndSaveRadarProjections() {
+        viewModelScope.launch {
+            runCatching {
+                val current = dashboardState.value
+                withContext(Dispatchers.IO) {
+                    val profiles = com.example.domain.model.DividendProjectionRadar.analyzeAndGenerateProjections(
+                        events = current.dividendEvents,
+                        realPositions = current.realPositions,
+                        operations = current.operations,
+                        jcpIrrfRatePercent = current.preferences.jcpIrrfRatePercent
+                    )
+                    val saved = repository.persistRadarProjections(profiles)
+                    profiles.size to saved
+                }
+            }.onSuccess { (eligibleAssets, savedCount) ->
+                _statusBannerMessage.value = if (eligibleAssets == 0) {
+                    "Nenhum ativo com 12+ meses de histórico real ainda para o Radar Estatístico."
+                } else {
+                    "Radar Estatístico atualizado: $eligibleAssets ativo(s) analisado(s), $savedCount projeção(ões) gerada(s) sem duplicar eventos reais."
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _statusBannerMessage.value = "Erro ao gerar projeções do Radar: ${err.localizedMessage ?: "falha"}"
+            }
+        }
+    }
+
+    fun recognizeUpcomingDividendsScreenshot(uri: Uri) {
+        viewModelScope.launch {
+            _upcomingDividendRecognitionState.value = UpcomingDividendRecognitionUiState.Loading
+            val res = upcomingDividendRecognizer.recognizeFromUri(uri)
+            res.onSuccess { recognized ->
+                _upcomingDividendRecognitionState.value = UpcomingDividendRecognitionUiState.Review(recognized)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _upcomingDividendRecognitionState.value = UpcomingDividendRecognitionUiState.Error(
+                    err.localizedMessage ?: "Não foi possível ler o print de próximos lançamentos."
+                )
+            }
+        }
+    }
+
+    fun commitRecognizedUpcomingDividends(items: List<com.example.data.repository.UpcomingDividendDraft>) {
+        viewModelScope.launch {
+            runCatching {
+                val irrf = dashboardState.value.preferences.jcpIrrfRatePercent
+                withContext(Dispatchers.IO) {
+                    repository.commitRecognizedUpcomingDividends(items, irrf)
+                }
+            }.onSuccess { saved ->
+                _upcomingDividendRecognitionState.value = UpcomingDividendRecognitionUiState.Idle
+                _statusBannerMessage.value = "$saved provento(s) confirmado(s) salvo(s) na Agenda (projeções equivalentes substituídas sem duplicar)."
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _statusBannerMessage.value = "Erro ao salvar proventos do print: ${err.localizedMessage ?: "falha"}"
+            }
+        }
+    }
+
+    fun dismissUpcomingDividendRecognition() {
+        _upcomingDividendRecognitionState.value = UpcomingDividendRecognitionUiState.Idle
+    }
+
+    fun explainDividendSnapshot(snapshot: DividendHistorySnapshot) {
+        viewModelScope.launch {
+            _dividendExplanationState.value = DividendExplanationUiState.Loading
+            runCatching {
+                val irrfRate = dashboardState.value.preferences.jcpIrrfRatePercent
+                val topPayers = snapshot.filteredEvents
+                    .filter { it.status != DividendStatus.CANCELLED }
+                    .groupBy { it.assetTicker }
+                    .mapValues { (_, list) -> list.sumOf { it.grossTotalBrl } }
+                    .entries
+                    .sortedByDescending { it.value }
+                    .take(5)
+                    .joinToString(", ") { (t, v) -> "$t: R$ ${"%.2f".format(v)}" }
+                    .ifBlank { "Nenhum ativo com provento no período" }
+
+                val groupDist = snapshot.filteredEvents
+                    .filter { it.status != DividendStatus.CANCELLED && it.dataComGroup != null }
+                    .groupBy { it.dataComGroup!!.code }
+                    .mapValues { (_, list) -> list.sumOf { it.grossTotalBrl } }
+                    .entries
+                    .sortedBy { it.key }
+                    .joinToString(", ") { (g, v) -> "$g: R$ ${"%.2f".format(v)}" }
+                    .ifBlank { "Sem ativos mensais em G1–G4" }
+
+                val jcpCount = snapshot.filteredEvents.count { it.eventType == DividendEventType.JCP && it.status != DividendStatus.CANCELLED }
+
+                val promptData = """
+                    - Recebido no mês: Bruto R$ ${"%.2f".format(snapshot.receivedThisMonthGrossBrl)} | Líquido R$ ${"%.2f".format(snapshot.receivedThisMonthNetBrl)}
+                    - A receber (Confirmado): Bruto R$ ${"%.2f".format(snapshot.confirmedPendingGrossBrl)} | Líquido R$ ${"%.2f".format(snapshot.confirmedPendingNetBrl)} (${snapshot.confirmedPaymentsCount} eventos)
+                    - Projetado: Bruto R$ ${"%.2f".format(snapshot.projectedGrossBrl)} | Líquido R$ ${"%.2f".format(snapshot.projectedNetBrl)} (${snapshot.projectedPaymentsCount} eventos)
+                    - Total do ano (Recebido + Confirmado): Bruto R$ ${"%.2f".format(snapshot.yearTotalGrossBrl)} | Líquido R$ ${"%.2f".format(snapshot.yearTotalNetBrl)}
+                    - Yield on Cost: ${"%.2f".format(snapshot.yieldOnCostPercent)}% | DY sobre preço atual: ${"%.2f".format(snapshot.dyOnCurrentPricePercent)}%
+                    - Top pagadores no filtro: $topPayers
+                    - Distribuição por grupos mensais Data-Com: $groupDist
+                    - Eventos JCP (IRRF ${"%.1f".format(irrfRate)}%): $jcpCount | Divergências Projetado×Recebido sinalizadas: ${snapshot.divergencesCount}
+                """.trimIndent()
+
+                withContext(Dispatchers.IO) {
+                    dividendAiRepository.explainDividendSummary(promptData)
+                }
+            }.onSuccess { explanation ->
+                _dividendExplanationState.value = DividendExplanationUiState.Ready(explanation)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _dividendExplanationState.value = DividendExplanationUiState.Error(
+                    err.localizedMessage ?: "Não foi possível gerar a explicação agora."
+                )
+            }
+        }
+    }
+
+    fun clearDividendExplanation() {
+        _dividendExplanationState.value = DividendExplanationUiState.Idle
     }
 
     fun transitionDividendStatus(
@@ -1883,8 +2044,9 @@ class InvestViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
 
+            val irrf = dashboardState.value.preferences.jcpIrrfRatePercent
             val result = withContext(Dispatchers.IO) {
-                val syncRes = repository.syncConfirmedDividendsFromQuotes(realPositions, freshQuotes)
+                val syncRes = repository.syncConfirmedDividendsFromQuotes(realPositions, freshQuotes, irrf)
                 // Reclassifica estritamente os grupos G1–G4 apenas para ativos identificados como pagadores mensais
                 realPositions.forEach { pos ->
                     val tkr = pos.ticker.trim().uppercase()

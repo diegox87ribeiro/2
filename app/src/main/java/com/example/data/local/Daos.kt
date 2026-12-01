@@ -131,6 +131,9 @@ interface PortfolioDao {
     )
     suspend fun getOperationsByTicker(portfolioType: String, ticker: String): List<PortfolioOperationEntity>
 
+    @Query("SELECT * FROM portfolio_operations ORDER BY createdAt ASC, id ASC")
+    suspend fun getAllOperationsOnce(): List<PortfolioOperationEntity>
+
     @Insert
     suspend fun insertOperation(op: PortfolioOperationEntity): Long
 

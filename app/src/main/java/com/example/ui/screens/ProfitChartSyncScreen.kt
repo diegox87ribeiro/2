@@ -249,7 +249,8 @@ fun ProfitChartSyncScreen(
                     value = endpointUrl,
                     onValueChange = { endpointUrl = it },
                     label = { Text("URL do ProfitChart Bridge (JSON ou CSV)") },
-                    placeholder = { Text("http://192.168.1.10:8080/profit/executions") },
+                    placeholder = { Text("https://seu-servidor/profit/executions") },
+                    supportingText = { Text("Use https:// para acesso externo; http:// apenas na rede local.") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("profitchart_endpoint_input")
                 )

@@ -902,7 +902,9 @@ class PortfolioRepository(
         source: String,
         notes: String,
         isRecurring: Boolean,
-        reason: String = ""
+        reason: String = "",
+        dataComDate: String = "",
+        jcpIrrfRatePercent: Double = 15.0
     ): Long = dividendHelper.saveDividendEvent(
         id = id,
         ticker = ticker,
@@ -916,7 +918,9 @@ class PortfolioRepository(
         source = source,
         notes = notes,
         isRecurring = isRecurring,
-        reason = reason
+        reason = reason,
+        dataComDate = dataComDate,
+        jcpIrrfRatePercent = jcpIrrfRatePercent
     )
 
     suspend fun transitionDividendStatus(
@@ -942,14 +946,32 @@ class PortfolioRepository(
 
     suspend fun syncConfirmedDividendsFromQuotes(
         realPositions: List<PortfolioItemView>,
-        quotesByTicker: Map<String, LiveMarketQuote>
-    ): DividendSyncResult = dividendHelper.syncConfirmedDividendsFromQuotes(realPositions, quotesByTicker)
+        quotesByTicker: Map<String, LiveMarketQuote>,
+        jcpIrrfRatePercent: Double = 15.0
+    ): DividendSyncResult = dividendHelper.syncConfirmedDividendsFromQuotes(
+        realPositions = realPositions,
+        quotesByTicker = quotesByTicker,
+        jcpIrrfRatePercent = jcpIrrfRatePercent
+    )
+
+    suspend fun persistRadarProjections(
+        profiles: List<com.example.domain.model.DividendRadarProfile>
+    ): Int = dividendHelper.persistRadarProjections(profiles)
+
+    suspend fun commitRecognizedUpcomingDividends(
+        items: List<UpcomingDividendDraft>,
+        jcpIrrfRatePercent: Double = 15.0
+    ): Int = dividendHelper.commitRecognizedUpcomingDividends(items, jcpIrrfRatePercent)
 
     suspend fun restoreFromAuditLog(auditId: Long): String =
         dividendHelper.restoreFromAuditLog(auditId)
 
     suspend fun updateDividendAutoSyncStatus(epochMs: Long, message: String) {
         prefs.updateDividendAutoSyncStatus(epochMs, message)
+    }
+
+    suspend fun setJcpIrrfRatePercent(ratePercent: Double) {
+        prefs.setJcpIrrfRatePercent(ratePercent)
     }
 
     suspend fun updatePosition(
@@ -1185,13 +1207,15 @@ class PortfolioRepository(
         enabled: Boolean,
         leadDays: Int,
         notifyDataCom: Boolean,
-        notifyDataEx: Boolean
+        notifyDataEx: Boolean,
+        notifyPaymentDay: Boolean = true
     ) {
         prefs.saveDividendDateAlertConfig(
             enabled = enabled,
             leadDays = leadDays,
             notifyDataCom = notifyDataCom,
-            notifyDataEx = notifyDataEx
+            notifyDataEx = notifyDataEx,
+            notifyPaymentDay = notifyPaymentDay
         )
     }
 

@@ -313,4 +313,27 @@ class FirebaseAiRepository : AiRepository {
             isDemoPlaceholder = false
         )
     }
+
+    override suspend fun explainDividendSummary(
+        calculatedSummaryPrompt: String
+    ): String {
+        val prompt = """
+            Você é o assistente de explicação do Monitor de Dividendos do INVEST AI.
+            REGRA ABSOLUTA: TODOS os números, datas e percentuais abaixo JÁ FORAM CALCULADOS pelo motor financeiro local.
+            NUNCA invente, altere ou recalcule nenhum valor, data ou percentual.
+            Escreva um resumo curto e objetivo (máximo 5 linhas ou 4 tópicos curtos em português do Brasil) destacando:
+            1) O que entra/está previsto no mês (recebido, confirmado e projetado)
+            2) Concentração nos principais pagadores ou grupos G1–G4
+            3) Se há JCP com IRRF retido ou divergências projetado × recebido que merecem conferência.
+
+            DADOS JÁ CALCULADOS:
+            $calculatedSummaryPrompt
+        """.trimIndent()
+
+        val response = GeminiResilience.executeWithFallback(GeminiTaskModel.FAST.modelId) { modelId ->
+            getOrCreateChatModel(modelId, useGoogleSearch = false).generateContent(prompt)
+        }
+        return response.text?.trim().orEmpty()
+            .ifBlank { "Não foi possível gerar a explicação agora. Tente novamente em instantes." }
+    }
 }

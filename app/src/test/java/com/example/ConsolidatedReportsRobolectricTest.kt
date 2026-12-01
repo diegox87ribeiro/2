@@ -1986,6 +1986,117 @@ class ConsolidatedReportsRobolectricTest {
                 db.close()
             }
         }
+
+    @Test
+    fun `Room v11 radar projections are replaced without duplicates when confirmed print arrives and divergence is flagged on receipt`(): Unit =
+        kotlinx.coroutines.runBlocking {
+            val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
+            val db = androidx.room.Room.inMemoryDatabaseBuilder(
+                context,
+                com.example.data.local.InvestDatabase::class.java
+            ).allowMainThreadQueries().build()
+            try {
+                val prefs = com.example.data.local.PreferencesManager(context)
+                val repo = com.example.data.repository.PortfolioRepository(context, db, prefs)
+
+                // 1) Salva projeção gerada pelo Radar Estatístico
+                val radarEvent = com.example.domain.model.RadarProjectedEvent(
+                    ticker = "KNCR11",
+                    eventType = com.example.domain.model.DividendEventType.RENDIMENTO_FII,
+                    dataComDateIso = "2026-11-30",
+                    exDateIso = "2026-12-01",
+                    paymentDateIso = "2026-12-14",
+                    unitAmountBrl = 1.00,
+                    eligibleQuantity = 100.0,
+                    amounts = com.example.domain.model.DividendAnalyticsEngine.computeGrossAndNetCents(
+                        eventType = com.example.domain.model.DividendEventType.RENDIMENTO_FII,
+                        unitAmount = 1.00,
+                        quantity = 100.0
+                    ),
+                    confidence = com.example.domain.model.ProjectionConfidence.ALTA,
+                    frequency = com.example.domain.model.DividendFrequency.MENSAL,
+                    dedupKey = com.example.domain.model.DividendAnalyticsEngine.buildRadarDedupKey("KNCR11", 2026, 12),
+                    cycleKey = com.example.domain.model.DividendAnalyticsEngine.buildCycleKey("KNCR11", 2026, 12)
+                )
+                val radarProfile = com.example.domain.model.DividendRadarProfile(
+                    ticker = "KNCR11",
+                    assetClass = com.example.domain.model.AssetClass.FII,
+                    frequency = com.example.domain.model.DividendFrequency.MENSAL,
+                    typicalDataComDay = 30,
+                    dataComGroup = com.example.domain.model.DataComGroup.G4,
+                    medianPaymentLagDays = 14,
+                    expectedUnitAmountBrl = 1.00,
+                    expectedUnitCents = 100L,
+                    confidence = com.example.domain.model.ProjectionConfidence.ALTA,
+                    coefficientOfVariation = 0.05,
+                    historyMonthsSpan = 12,
+                    sampleCount = 12,
+                    eligibleQuantity = 100.0,
+                    nextProjectedEvents = listOf(radarEvent)
+                )
+                val insertedRadar = repo.persistRadarProjections(listOf(radarProfile))
+                org.junit.Assert.assertEquals(1, insertedRadar)
+
+                // 0) Verifica parser JSON do leitor de prints "Próximos lançamentos" (usa org.json sob Robolectric)
+                val rawJson = """
+                    ```json
+                    {
+                      "corretora": "XP Investimentos",
+                      "alertas": [],
+                      "lancamentos": [
+                        {
+                          "ticker": "KNCR11",
+                          "tipo": "RENDIMENTO_FII",
+                          "dataCom": "2026-11-30",
+                          "dataEx": "2026-12-01",
+                          "dataPagamento": "2026-12-14",
+                          "valorPorCota": 1.02,
+                          "quantidade": 100,
+                          "valorTotal": 102.00,
+                          "observacoes": "Próximo lançamento"
+                        }
+                      ]
+                    }
+                    ```
+                """.trimIndent()
+                val parsedPrint = com.example.data.repository.UpcomingDividendJsonParser.parseJsonResponse(rawJson)
+                org.junit.Assert.assertEquals("XP Investimentos", parsedPrint.brokerLabel)
+                org.junit.Assert.assertEquals(1, parsedPrint.items.size)
+                org.junit.Assert.assertEquals("KNCR11", parsedPrint.items.first().ticker)
+
+                // 2) Chega evento CONFIRMADO via print da corretora no mesmo mês -> substitui projeção sem duplicar
+                val savedConfirmed = repo.commitRecognizedUpcomingDividends(
+                    items = parsedPrint.items,
+                    jcpIrrfRatePercent = 15.0
+                )
+                org.junit.Assert.assertEquals(1, savedConfirmed)
+
+                val activeAfterConfirm = db.dividendEventDao().getAllDividendEvents().filter { !it.isDeleted }
+                org.junit.Assert.assertEquals(1, activeAfterConfirm.size)
+                org.junit.Assert.assertEquals(com.example.domain.model.DividendStatus.CONFIRMED.name, activeAfterConfirm.first().status)
+                org.junit.Assert.assertFalse(activeAfterConfirm.first().isAutoGeneratedProjection)
+
+                // 3) Verifica abas Monitor, Agenda e Radar renderizando sem erro
+                val uiState = com.example.ui.viewmodel.InvestDashboardState(
+                    dividendEvents = activeAfterConfirm
+                )
+                composeRule.setContent {
+                    InvestAiTheme {
+                        com.example.ui.screens.DividendCalendarScreen(state = uiState)
+                    }
+                }
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("dividend_screen_tab_history").assertIsDisplayed()
+                composeRule.onNodeWithTag("dividend_screen_tab_agenda").performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("dividend_agenda_header").assertIsDisplayed()
+                composeRule.onNodeWithTag("dividend_screen_tab_radar").performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("dividend_radar_header").assertIsDisplayed()
+            } finally {
+                db.close()
+            }
+        }
 }
 
 

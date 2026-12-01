@@ -306,18 +306,67 @@ object ProfitChartParsers {
     }
 }
 
+object ProfitChartEndpointValidator {
+    fun validateUrl(endpointUrl: String): Result<String> {
+        val cleanUrl = endpointUrl.trim()
+        if (cleanUrl.isBlank()) {
+            return Result.failure(
+                IllegalArgumentException("Informe a URL do ProfitChart Bridge (ex.: https://seu-servidor/profit/executions).")
+            )
+        }
+        val uri = runCatching { java.net.URI(cleanUrl) }.getOrNull()
+            ?: return Result.failure(IllegalArgumentException("URL inválida. Verifique o endereço informado."))
+        val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+        val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+        if (host.isBlank()) {
+            return Result.failure(IllegalArgumentException("Informe um host válido na URL do ProfitChart Bridge."))
+        }
+        return when (scheme) {
+            "https" -> Result.success(cleanUrl)
+            "http" -> {
+                if (isPrivateLanOrLoopback(host)) {
+                    Result.success(cleanUrl)
+                } else {
+                    Result.failure(
+                        IllegalArgumentException(
+                            "Por segurança, HTTP sem criptografia só é permitido na sua rede local (localhost, 10.x, 192.168.x ou 172.16-31.x). Use https:// para servidores externos."
+                        )
+                    )
+                }
+            }
+            else -> Result.failure(
+                IllegalArgumentException("Use https:// (recomendado) ou http:// apenas na sua rede local.")
+            )
+        }
+    }
+
+    internal fun isPrivateLanOrLoopback(host: String): Boolean {
+        val clean = host.trim().lowercase(Locale.ROOT).removePrefix("[").removeSuffix("]")
+        if (clean == "localhost" || clean == "127.0.0.1" || clean == "::1" || clean.endsWith(".local")) {
+            return true
+        }
+        val parts = clean.split(".")
+        if (parts.size != 4) return false
+        val octets = parts.map { it.toIntOrNull() ?: return false }
+        if (octets.any { it !in 0..255 }) return false
+        return when {
+            octets[0] == 10 -> true
+            octets[0] == 127 -> true
+            octets[0] == 192 && octets[1] == 168 -> true
+            octets[0] == 172 && octets[1] in 16..31 -> true
+            else -> false
+        }
+    }
+}
+
 class ProfitChartConnector(
     private val context: Context,
     private val client: OkHttpClient = defaultClient()
 ) {
     suspend fun fetchFromEndpoint(endpointUrl: String, authToken: String): Result<ProfitChartParseOutcome> =
         withContext(Dispatchers.IO) {
-            val cleanUrl = endpointUrl.trim()
-            if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
-                return@withContext Result.failure(
-                    IllegalArgumentException("Informe uma URL válida iniciando com https:// ou http:// (ex.: http://192.168.1.10:8080/profit/executions).")
-                )
-            }
+            val validated = ProfitChartEndpointValidator.validateUrl(endpointUrl)
+            val cleanUrl = validated.getOrElse { return@withContext Result.failure(it) }
             try {
                 val reqBuilder = Request.Builder()
                     .url(cleanUrl)
