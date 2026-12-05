@@ -52,6 +52,7 @@ import com.example.domain.model.ConsolidatedExecutiveReport
 import com.example.domain.model.ConsolidatedReportAggregator
 import com.example.domain.model.FirestoreAssetAuditSummary
 import com.example.domain.model.HhiRiskReport
+import com.example.ui.components.ActivityReportPdfCard
 import com.example.ui.components.DataDisclaimerBanner
 import com.example.ui.components.FilterChipBar
 import com.example.ui.components.FintechCard
@@ -337,6 +338,13 @@ fun ReportsAndArchitectureScreen(
                     }
                 }
             }
+        }
+
+        item {
+            ActivityReportPdfCard(
+                state = state,
+                initialTickerFilter = tickerFilter
+            )
         }
 
         item {

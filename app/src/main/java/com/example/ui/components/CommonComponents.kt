@@ -333,7 +333,8 @@ fun GroupBadge(
 fun <T> FilterChipBar(
     options: List<Pair<T, String>>,
     selected: T,
-    onSelect: (T) -> Unit
+    onSelect: (T) -> Unit,
+    testTagPrefix: String? = null
 ) {
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -341,6 +342,11 @@ fun <T> FilterChipBar(
     ) {
         options.forEach { (key, label) ->
             val isSelected = key == selected
+            val chipModifier = if (testTagPrefix != null) {
+                Modifier.testTag("${testTagPrefix}${key?.toString() ?: "ALL"}")
+            } else {
+                Modifier
+            }
             FilterChip(
                 selected = isSelected,
                 onClick = { onSelect(key) },
@@ -348,7 +354,8 @@ fun <T> FilterChipBar(
                 colors = FilterChipDefaults.filterChipColors(
                     selectedContainerColor = EmeraldContainer,
                     selectedLabelColor = EmeraldPrimary
-                )
+                ),
+                modifier = chipModifier
             )
         }
     }

@@ -38,4 +38,15 @@
     <string name="brokerage_note_review_title">Revisar Nota de Corretagem (PDF)</string>
     <string name="brokerage_note_error_title">Não foi possível ler a nota ou print</string>
     <string name="brokerage_note_pick_another_cta">Outro Arquivo</string>
+    <string name="activity_pdf_title">Relatório de Atividades (PDF)</string>
+    <string name="activity_pdf_subtitle">Gere um documento A4 multipágina com operações, proventos, auditoria e posição consolidada da carteira.</string>
+    <string name="activity_pdf_save_cta">Salvar PDF</string>
+    <string name="activity_pdf_share_cta">Compartilhar PDF</string>
+    <string name="activity_pdf_portfolio_shortcut">Relatório de Atividades (PDF)</string>
+    <string name="activity_pdf_dialog_title">Emitir Relatório de Atividades (PDF)</string>
+    <string name="activity_pdf_dialog_close">Fechar</string>
+    <string name="activity_pdf_generating">Gerando PDF…</string>
+    <string name="cd_activity_pdf_icon">Ícone de relatório de atividades em PDF</string>
+    <string name="cd_activity_pdf_save">Salvar relatório de atividades em PDF</string>
+    <string name="cd_activity_pdf_share">Compartilhar relatório de atividades em PDF</string>
 </resources>

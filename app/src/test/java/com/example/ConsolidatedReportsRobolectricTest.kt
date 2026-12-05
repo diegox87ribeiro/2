@@ -2097,6 +2097,138 @@ class ConsolidatedReportsRobolectricTest {
                 db.close()
             }
         }
+
+    @Test
+    fun `activity report PDF generator builds valid multipage PDF and Reports UI displays PDF controls`() {
+        val refCal = com.example.domain.model.B3CalendarUtils.calendarSaoPaulo(2026, java.util.Calendar.DECEMBER, 5)
+        val refMillis = refCal.timeInMillis
+
+        val samplePositions = listOf(
+            com.example.domain.model.PortfolioItemView(
+                id = 1L,
+                portfolioType = com.example.domain.model.PortfolioType.REAL,
+                ticker = "HGLG11",
+                name = "Pátria Logística",
+                assetClass = com.example.domain.model.AssetClass.FII,
+                quantity = 30.0,
+                averagePrice = 154.0,
+                currentPrice = 158.0,
+                sector = "Logística",
+                dataComDay = 30,
+                dataSourceLabel = "Importação XLSX",
+                isDemo = false,
+                hasMarketPrice = true
+            ),
+            com.example.domain.model.PortfolioItemView(
+                id = 2L,
+                portfolioType = com.example.domain.model.PortfolioType.REAL,
+                ticker = "ITUB4",
+                name = "Itaú Unibanco PN",
+                assetClass = com.example.domain.model.AssetClass.ACOES_BR,
+                quantity = 120.0,
+                averagePrice = 33.50,
+                currentPrice = 36.20,
+                sector = "Bancos",
+                dataComDay = 30,
+                dataSourceLabel = "Importação XLSX",
+                isDemo = false,
+                hasMarketPrice = true
+            )
+        )
+
+        // Gera operações e auditorias suficientes para acionar paginação automática em múltiplas páginas A4
+        val manyOps = (1..35).map { idx ->
+            com.example.data.local.PortfolioOperationEntity(
+                id = idx.toLong(),
+                portfolioType = com.example.domain.model.PortfolioType.REAL.name,
+                ticker = if (idx % 2 == 0) "HGLG11" else "ITUB4",
+                operationType = if (idx % 5 == 0) {
+                    com.example.domain.model.OperationType.VENDA.name
+                } else {
+                    com.example.domain.model.OperationType.COMPRA.name
+                },
+                quantity = 5.0,
+                unitPrice = 40.0 + idx,
+                totalValue = 5.0 * (40.0 + idx),
+                dateIso = "2026-11-${String.format(java.util.Locale.US, "%02d", ((idx - 1) % 28) + 1)}",
+                notes = "Nota corretagem #$idx",
+                createdAt = refMillis - idx * 3_600_000L
+            )
+        }
+        val manyDividends = (1..12).map { idx ->
+            com.example.data.local.DividendEventEntity(
+                id = idx.toLong(),
+                assetTicker = if (idx % 2 == 0) "HGLG11" else "ITUB4",
+                eventType = com.example.domain.model.DividendEventType.RENDIMENTO_FII.name,
+                status = com.example.domain.model.DividendStatus.RECEIVED.name,
+                dataComDateIso = "2026-10-30",
+                paymentDateIso = "2026-11-15",
+                unitAmount = 1.10,
+                quantityReference = 30.0,
+                totalAmount = 33.0,
+                grossTotalCents = 3300L,
+                netTotalCents = 3300L,
+                source = "Manual"
+            )
+        }
+        val manyAudits = (1..10).map { idx ->
+            com.example.data.local.FinancialAuditLogEntity(
+                id = idx.toLong(),
+                entityType = "OPERATION",
+                entityId = idx.toLong(),
+                ticker = "HGLG11",
+                actionType = "CREATE",
+                previousStatus = "",
+                newStatus = "ATIVO",
+                newSummary = "Registro de operação #$idx",
+                reason = "Sincronização de atividades",
+                changedAt = refMillis - idx * 1_800_000L
+            )
+        }
+
+        val state = com.example.ui.viewmodel.InvestDashboardState(
+            realPositions = samplePositions,
+            realHhi = com.example.domain.model.HhiRiskReport.calculate(samplePositions, 2500.0),
+            operations = manyOps,
+            dividendEvents = manyDividends,
+            financialAuditLogs = manyAudits
+        )
+
+        val reportData = com.example.domain.model.ActivityReportBuilder.build(
+            state = state,
+            config = com.example.domain.model.ActivityReportConfig(
+                period = com.example.domain.model.ActivityReportPeriod.ALL
+            ),
+            referenceMillis = refMillis
+        )
+        val (pdfBytes, pageCount) = com.example.data.export.ActivityReportPdfGenerator.generatePdfBytes(reportData)
+        org.junit.Assert.assertTrue("PDF deve possuir conteúdo", pdfBytes.isNotEmpty())
+        val header = String(pdfBytes.copyOfRange(0, minOf(5, pdfBytes.size)), Charsets.US_ASCII)
+        org.junit.Assert.assertEquals("%PDF-", header)
+        org.junit.Assert.assertTrue("Relatório extenso deve gerar múltiplas páginas A4", pageCount >= 2)
+        org.junit.Assert.assertTrue(
+            com.example.data.export.ActivityReportPdfGenerator.suggestedFileName(reportData).endsWith(".pdf")
+        )
+
+        // Verifica UI na tela de Relatórios Gerenciais
+        composeRule.setContent {
+            InvestAiTheme {
+                com.example.ui.screens.ReportsAndArchitectureScreen(
+                    state = state,
+                    reportText = "Prévia TXT",
+                    onSaveFutureIntegrations = { _, _ -> }
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("reports_lazy_column")
+            .performScrollToNode(hasTestTag("activity_pdf_report_card"))
+        composeRule.onNodeWithTag("activity_pdf_report_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("activity_pdf_period_LAST_30D").performClick()
+        composeRule.onNodeWithTag("activity_pdf_section_operations").assertExists()
+        composeRule.onNodeWithTag("emit_activity_pdf_button").assertExists()
+        composeRule.onNodeWithTag("share_activity_pdf_button").assertExists()
+    }
 }
 
 

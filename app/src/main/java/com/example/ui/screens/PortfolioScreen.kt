@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.UploadFile
@@ -63,6 +64,7 @@ import com.example.domain.model.OrderScreenshotRecognitionState
 import com.example.domain.model.PortfolioItemView
 import com.example.domain.model.PortfolioType
 import com.example.domain.model.RecognizedOrderDraft
+import com.example.ui.components.ActivityReportPdfDialog
 import com.example.ui.components.DataDisclaimerBanner
 import com.example.ui.components.FintechCard
 import com.example.ui.components.formatBrl
@@ -130,6 +132,7 @@ fun PortfolioScreen(
     var showCashDialog by remember { mutableStateOf(false) }
     var showSpecDialog by remember { mutableStateOf(false) }
     var showAuditDialog by remember { mutableStateOf(false) }
+    var showActivityPdfDialog by remember { mutableStateOf(false) }
     var selectedPositionForEdit by remember { mutableStateOf<PortfolioItemView?>(null) }
     var pendingDeletePosition by remember { mutableStateOf<PortfolioItemView?>(null) }
     var selectedOperationForEdit by remember { mutableStateOf<com.example.data.local.PortfolioOperationEntity?>(null) }
@@ -436,6 +439,24 @@ fun PortfolioScreen(
                         }
                     }
 
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { showActivityPdfDialog = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("portfolio_open_activity_pdf_button")
+                    ) {
+                        Icon(
+                            Icons.Default.PictureAsPdf,
+                            contentDescription = null,
+                            tint = EmeraldPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Relatório de Atividades (PDF)", color = EmeraldPrimary)
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -712,6 +733,15 @@ fun PortfolioScreen(
             auditLogs = state.financialAuditLogs,
             onDismiss = { showAuditDialog = false },
             onRestoreAuditEntry = onRestoreAuditEntry
+        )
+    }
+
+    if (showActivityPdfDialog) {
+        ActivityReportPdfDialog(
+            state = state,
+            initialPortfolioType = selectedType,
+            onNotify = onNotify,
+            onDismiss = { showActivityPdfDialog = false }
         )
     }
 

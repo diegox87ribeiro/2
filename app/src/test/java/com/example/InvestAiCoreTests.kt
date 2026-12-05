@@ -2452,6 +2452,191 @@ class InvestAiCoreTests {
         assertTrue(com.example.data.repository.ProfitChartEndpointValidator.validateUrl("http://192.168.1.50:8080/profit").isSuccess)
         assertFalse(com.example.data.repository.ProfitChartEndpointValidator.validateUrl("http://public-server.example.com/profit").isSuccess)
     }
+
+    @Test
+    fun `activity report builder filters by period, ticker, and aggregates operations, dividends, audit logs and positions`() {
+        val refCal = com.example.domain.model.B3CalendarUtils.calendarSaoPaulo(2026, java.util.Calendar.DECEMBER, 5)
+        val refMillis = refCal.timeInMillis
+        val tenDaysAgoMillis = refMillis - 10L * 24L * 60L * 60L * 1000L
+        val sixtyDaysAgoMillis = refMillis - 60L * 24L * 60L * 60L * 1000L
+
+        val hglgPos = PortfolioItemView(
+            id = 1L,
+            portfolioType = PortfolioType.REAL,
+            ticker = "HGLG11",
+            name = "Pátria Logística",
+            assetClass = AssetClass.FII,
+            quantity = 20.0,
+            averagePrice = 155.0,
+            currentPrice = 160.0,
+            sector = "Logística",
+            dataComDay = 30,
+            dataSourceLabel = "Importação",
+            isDemo = false,
+            hasMarketPrice = true
+        )
+        val itubPos = PortfolioItemView(
+            id = 2L,
+            portfolioType = PortfolioType.REAL,
+            ticker = "ITUB4",
+            name = "Itaú Unibanco PN",
+            assetClass = AssetClass.ACOES_BR,
+            quantity = 100.0,
+            averagePrice = 32.0,
+            currentPrice = 35.0,
+            sector = "Bancos",
+            dataComDay = 30,
+            dataSourceLabel = "Importação",
+            isDemo = false,
+            hasMarketPrice = true
+        )
+
+        val ops = listOf(
+            com.example.data.local.PortfolioOperationEntity(
+                id = 1L,
+                portfolioType = PortfolioType.REAL.name,
+                ticker = "HGLG11",
+                operationType = OperationType.COMPRA.name,
+                quantity = 10.0,
+                unitPrice = 155.0,
+                totalValue = 1550.0,
+                dateIso = "2026-11-25",
+                notes = "Aporte mensal",
+                createdAt = tenDaysAgoMillis
+            ),
+            com.example.data.local.PortfolioOperationEntity(
+                id = 2L,
+                portfolioType = PortfolioType.REAL.name,
+                ticker = "ITUB4",
+                operationType = OperationType.VENDA.name,
+                quantity = 20.0,
+                unitPrice = 35.0,
+                totalValue = 700.0,
+                dateIso = "2026-12-01",
+                notes = "Realização parcial",
+                createdAt = refMillis
+            ),
+            com.example.data.local.PortfolioOperationEntity(
+                id = 3L,
+                portfolioType = PortfolioType.REAL.name,
+                ticker = "HGLG11",
+                operationType = OperationType.COMPRA.name,
+                quantity = 10.0,
+                unitPrice = 150.0,
+                totalValue = 1500.0,
+                dateIso = "2026-09-10",
+                notes = "Compra antiga",
+                createdAt = sixtyDaysAgoMillis
+            )
+        )
+
+        val dividends = listOf(
+            com.example.data.local.DividendEventEntity(
+                id = 10L,
+                assetTicker = "HGLG11",
+                eventType = com.example.domain.model.DividendEventType.RENDIMENTO_FII.name,
+                status = com.example.domain.model.DividendStatus.RECEIVED.name,
+                dataComDateIso = "2026-10-30",
+                paymentDateIso = "2026-11-16",
+                unitAmount = 1.10,
+                quantityReference = 20.0,
+                totalAmount = 22.0,
+                grossTotalCents = 2200L,
+                netTotalCents = 2200L,
+                source = "Manual"
+            ),
+            com.example.data.local.DividendEventEntity(
+                id = 11L,
+                assetTicker = "ITUB4",
+                eventType = com.example.domain.model.DividendEventType.JCP.name,
+                status = com.example.domain.model.DividendStatus.RECEIVED.name,
+                dataComDateIso = "2026-10-30",
+                paymentDateIso = "2026-12-01",
+                unitAmount = 1.00,
+                quantityReference = 100.0,
+                totalAmount = 100.0,
+                irrfRatePercent = 15.0,
+                source = "Brapi"
+            ),
+            com.example.data.local.DividendEventEntity(
+                id = 12L,
+                assetTicker = "HGLG11",
+                eventType = com.example.domain.model.DividendEventType.RENDIMENTO_FII.name,
+                status = com.example.domain.model.DividendStatus.RECEIVED.name,
+                paymentDateIso = "2026-11-20",
+                totalAmount = 99.0,
+                isDeleted = true
+            )
+        )
+
+        val audits = listOf(
+            com.example.data.local.FinancialAuditLogEntity(
+                id = 100L,
+                entityType = "OPERATION",
+                entityId = 1L,
+                ticker = "HGLG11",
+                actionType = "CREATE",
+                newStatus = "ATIVO",
+                newSummary = "Compra de 10 HGLG11",
+                changedAt = tenDaysAgoMillis
+            ),
+            com.example.data.local.FinancialAuditLogEntity(
+                id = 101L,
+                entityType = "OPERATION",
+                entityId = 3L,
+                ticker = "HGLG11",
+                actionType = "CREATE",
+                newStatus = "ATIVO",
+                newSummary = "Compra antiga",
+                changedAt = sixtyDaysAgoMillis
+            )
+        )
+
+        val state = com.example.ui.viewmodel.InvestDashboardState(
+            realPositions = listOf(hglgPos, itubPos),
+            realHhi = HhiRiskReport.calculate(listOf(hglgPos, itubPos), 1200.0),
+            operations = ops,
+            dividendEvents = dividends,
+            financialAuditLogs = audits
+        )
+
+        // Janela 30 dias: ignora operação e auditoria de 60+ dias atrás e exclui provento deletado
+        val report30d = com.example.domain.model.ActivityReportBuilder.build(
+            state = state,
+            config = com.example.domain.model.ActivityReportConfig(
+                period = com.example.domain.model.ActivityReportPeriod.LAST_30D
+            ),
+            referenceMillis = refMillis
+        )
+        assertEquals(2, report30d.operations.size)
+        assertEquals(1550.0, report30d.totalBoughtBrl, 0.01)
+        assertEquals(700.0, report30d.totalSoldBrl, 0.01)
+        assertEquals(-850.0, report30d.netOperationsFlowBrl, 0.01)
+        assertEquals(2, report30d.dividends.size)
+        assertEquals(122.0, report30d.receivedDividendsGrossBrl, 0.01)
+        // 22.00 (FII isento) + 85.00 (JCP líquido 15% IRRF) = 107.00
+        assertEquals(107.0, report30d.receivedDividendsNetBrl, 0.01)
+        assertEquals(1, report30d.auditLogs.size)
+        assertEquals(2, report30d.positions.size)
+
+        // Todo o histórico + filtro de ticker HGLG11
+        val reportAllHglg = com.example.domain.model.ActivityReportBuilder.build(
+            state = state,
+            config = com.example.domain.model.ActivityReportConfig(
+                period = com.example.domain.model.ActivityReportPeriod.ALL,
+                tickerFilter = "HGLG11"
+            ),
+            referenceMillis = refMillis
+        )
+        assertEquals(2, reportAllHglg.operations.size)
+        assertEquals(3050.0, reportAllHglg.totalBoughtBrl, 0.01)
+        assertEquals(0.0, reportAllHglg.totalSoldBrl, 0.01)
+        assertEquals(1, reportAllHglg.dividends.size)
+        assertEquals(22.0, reportAllHglg.receivedDividendsNetBrl, 0.01)
+        assertEquals(2, reportAllHglg.auditLogs.size)
+        assertEquals(1, reportAllHglg.positions.size)
+        assertEquals("HGLG11", reportAllHglg.positions.first().ticker)
+    }
 }
 
 
